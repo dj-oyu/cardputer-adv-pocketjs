@@ -10,6 +10,10 @@
 #include "fonts.h"
 #include "nvs.h"
 #include "esp_log.h"
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+#include "msp2807.h"
+#define TUTORIAL_EXTERNAL 1
+#endif
 #include <string.h>
 #include <stdio.h>
 
@@ -23,6 +27,10 @@ static bool     saw_error;      // chapter 2: an exception has been seen
 static tutorial_state_t state;
 static bool     dirty=true;
 static char     verdict[40];
+#ifdef TUTORIAL_EXTERNAL
+static bool external_available;
+static unsigned external_chapter;
+#endif
 
 static uint16_t *strip;
 static int strip_y, strip_h;
@@ -70,6 +78,10 @@ static void enter_chapter(unsigned index) {
 
 void tutorial_open(void) {
     enter_chapter(recall_progress());
+#ifdef TUTORIAL_EXTERNAL
+    external_available=msp2807_surface_ready() && jpfont_ready(JPFONT_TEXT);
+    external_chapter=lesson_count();
+#endif
     ESP_LOGI("tutorial","OPEN chapter=%u of %u",chapter+1,lesson_count());
 }
 
@@ -222,7 +234,76 @@ static void jp(int x,int y,const char *s,uint16_t colour) {
     if(!s||!*s) return;
     jpfont_draw(JPFONT_TEXT,strip,strip_y,strip_h,x,y,s,strlen(s),colour);
 }
+
+#ifdef TUTORIAL_EXTERNAL
+static void reference_text(uint16_t *pixels,int y,int rows,int x,int top,
+                           const char *text,size_t len,uint16_t colour) {
+    if(!len || top>=y+rows || top+LINE_H<=y) return;
+    jpfont_draw_clip_width(JPFONT_TEXT,pixels,y,rows,x,top,text,len,colour,
+                           0,MSP2807_WIDTH-8,MSP2807_WIDTH);
+}
+
+static void draw_reference_strip(uint16_t *pixels,int y,int rows) {
+    const lesson_t *lesson=lesson_at(chapter);
+    const uint16_t ground=board_rgb(7,13,23), ink=board_rgb(223,233,245);
+    const uint16_t accent=board_rgb(132,203,250), dim=board_rgb(157,178,203);
+    const uint16_t example=board_rgb(175,226,196), rule=board_rgb(36,57,80);
+    for(int i=0;i<MSP2807_WIDTH*rows;i++) pixels[i]=ground;
+    paint_begin_width(pixels,y,rows,MSP2807_WIDTH);
+    char progress[12];
+    snprintf(progress,sizeof(progress),"%u/%u",chapter+1,lesson_count());
+    paint_ascii(MSP2807_WIDTH-31,9,progress,dim);
+    paint_fill(8,24,MSP2807_WIDTH-16,1,rule);
+    paint_fill(8,118,MSP2807_WIDTH-16,1,rule);
+
+    reference_text(pixels,y,rows,10,6,lesson->title,strlen(lesson->title),accent);
+    for(unsigned i=0;i<LESSON_BODY_ROWS;i++)
+        reference_text(pixels,y,rows,10,31+14*i,lesson->body[i],strlen(lesson->body[i]),ink);
+    reference_text(pixels,y,rows,10,102,lesson->hint,strlen(lesson->hint),dim);
+    reference_text(pixels,y,rows,10,123,"見本",sizeof("見本")-1,accent);
+
+    const char *source=lesson->code;
+    for(int top=139;*source && top+LINE_H<=MSP2807_HEIGHT;top+=LINE_H) {
+        size_t len=strcspn(source,"\n");
+        reference_text(pixels,y,rows,10,top,source,len,example);
+        source+=len;
+        if(*source=='\n') source++;
+    }
+}
+
+void tutorial_present_reference(void) {
+    if(!external_available || external_chapter==chapter) return;
+    external_available=msp2807_present_bands(MSP2807_ALL_BANDS,draw_reference_strip);
+    if(external_available) external_chapter=chapter;
+}
+
+static void draw_lesson_status(uint16_t ink,uint16_t dim,uint16_t accent,uint16_t good) {
+    if(!cleared) {
+        jp(6,24,"課題と見本は外部LCD",ink);
+        jp(6,44,"Enter で編集を始める",accent);
+        jp(6,62,"編集中は Ctrl+R で実行",dim);
+        if(verdict[0]) jp(6,89,verdict,accent);
+        return;
+    }
+    jp(6,22,verdict,good);
+    unsigned count=jsconsole_count();
+    if(count) {
+        paint_ascii(6,44,"CONSOLE",dim);
+        unsigned first=count>4?count-4:0;
+        for(unsigned i=first;i<count;i++) jp(6,54+(int)(i-first)*LINE_H,jsconsole_line(i),ink);
+    }
+}
+#endif
+
+void tutorial_repaint_all(void) {
+    dirty=true;
+    if(state==TUTORIAL_WRITING) code_repaint_all();
+}
+
 void tutorial_draw(void) {
+#ifdef TUTORIAL_EXTERNAL
+    tutorial_present_reference();
+#endif
     if(state==TUTORIAL_WRITING) { code_draw(); dirty=false; return; }
     dirty=false;
     strip=board_strip();
@@ -248,6 +329,10 @@ void tutorial_draw(void) {
         if(reference) {
             for(unsigned r=0;r<LESSON_REF_ROWS;r++)
                 jp(6,BODY_TOP+(int)r*LINE_H,lesson_reference(r),ink);
+#ifdef TUTORIAL_EXTERNAL
+        } else if(external_available) {
+            draw_lesson_status(ink,dim,accent,good);
+#endif
         } else {
             for(unsigned r=0;r<LESSON_BODY_ROWS;r++)
                 jp(6,BODY_TOP+(int)r*LINE_H,l->body[r],ink);

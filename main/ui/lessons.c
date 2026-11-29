@@ -15,61 +15,61 @@ static const char PRELUDE_T[] =
 
 static const lesson_t LESSONS[] = {
 {
-    .title="しゃべらせてみる",
-    .body={"まず hello と出します。",
-           "下の1行をそのまま打ち、",
-           "Ctrl+R を押してください。",
-           "print は「出せ」の合図、",
-           "' 'の中身がそのまま出ます。"},
-    .hint="赤い字が出たら綴りを確認",
+    .title="1行で hello を出す",
+    .body={"Enter でエディタを開こう。",
+           "print('hello') と入力し、",
+           "Ctrl+R を押して実行する。",
+           "コンソールに hello が",
+           "出れば成功。' ' は文字列。"},
+    .hint="赤い字が出たら、綴りと括弧を確認。",
     .code="print('hello')\n",
     .preload=false, .prelude=NULL,
     .check=CHECK_PRINTS, .want="hello",
 },
 {
-    .title="間違いを読む",
-    .body={"わざと間違えます。",
-           "print を prnt に変えて",
-           "Ctrl+R を押すと赤い字で",
-           "prnt is not defined",
-           "と出ます。直せば消えます。"},
-    .hint="意味は「prnt は知らない」",
+    .title="エラーから綴りを直す",
+    .body={"まず prnt('hello') を実行。",
+           "コンソールの赤い字から",
+           "prnt を見つけよう。",
+           "print に直してもう一度実行。",
+           "hello が出れば修正できた。"},
+    .hint="is not defined は「その名前は未定義」。",
     .code="prnt('hello')\n",
     .preload=false, .prelude=NULL,
     .check=CHECK_ERROR_THEN_PRINTS, .want="is not defined", .want2="hello",
 },
 {
-    .title="計算させる",
-    .body={"数を出すときは ' '",
-           "で囲みません。",
-           "print(1 + 2) で 3、",
-           "print('1 + 2') だと",
-           "そのまま 1 + 2 と出ます。"},
-    .hint="下の欄に 3 が出れば合格",
-    .code="print(1 + 2)\n",
+    .title="式と文字列を比べる",
+    .body={"print(1 + 2) で式を計算。",
+           "print('1 + 2') は文字列。",
+           "2行を実行して違いを確認。",
+           "コンソールには順に",
+           "3 と 1 + 2 が表示される。"},
+    .hint="数字や + を変えて、結果を予想しよう。",
+    .code="print(1 + 2)\nprint('1 + 2')\n",
     .preload=false, .prelude=NULL,
     .check=CHECK_PRINTS, .want="3",
 },
 {
-    .title="箱に入れる",
-    .body={"同じ数を何度も使うなら",
-           "箱に入れます。",
-           "let a = 5 は「a という",
-           "箱を用意して 5 を入れる」",
-           "a * 2 で中身を2倍。"},
-    .hint="10 と 6 が出れば合格",
+    .title="変数で同じ値を使う",
+    .body={"let a = 5 で値に名前を付ける。",
+           "a * 2 は2倍、a + 1 は1足す。",
+           "同じ a を2つの式で使って、",
+           "コンソールに 10 と 6 を出す。",
+           "次は a の値だけ変えてみよう。"},
+    .hint="2つの結果が一緒に変わることを確かめよう。",
     .code="let a = 5\nprint(a * 2)\nprint(a + 1)\n",
     .preload=false, .prelude=NULL,
     .check=CHECK_PRINTS_BOTH, .want="10", .want2="6",
 },
 {
-    .title="画面を塗る",
-    .body={"replace は画面を描き直",
-           "す係、background は背",
-           "景の色。最後の行は見せ",
-           "続ける係。0x000000ff",
-           "を 0x2050a0ff に変えて実行"},
-    .hint="Escで戻る。色は 0xRRGGBBff",
+    .title="背景色を変える",
+    .body={"replace で画面を組み立てる。",
+           "background の黒を青に変更。",
+           "0x000000ff → 0x2050a0ff",
+           "実行して内蔵LCDの色を確認。",
+           "Esc で実行を終えて戻る。"},
+    .hint="色は RGB と不透明度。末尾の ff は不透明。",
     .code="kobako.kasane.replace(tx => {\n"
           "  tx.background(0x000000ff)\n"
           "})\n"
@@ -78,13 +78,13 @@ static const lesson_t LESSONS[] = {
     .check=CHECK_CHANGED, .want="0x000000ff",
 },
 {
-    .title="文字を置く",
-    .body={"tx.text は文字を置く係。",
-           "bounds は置く場所、color",
-           "は色、text は中身です。",
-           "まず実行、次に HELLO を",
-           "好きな英字に変えて実行。"},
-    .hint="日本語は9章で。まず英字で",
+    .title="画面に好きな文字を置く",
+    .body={"tx.text で画面に文字を置く。",
+           "text は内容、color は色。",
+           "まず実行して HELLO を確認。",
+           "Esc で戻り、HELLO を好きな",
+           "英字に変えてもう一度実行。"},
+    .hint="bounds は文字の範囲。次の章で動かそう。",
     .code="kobako.kasane.replace(tx => {\n"
           "  tx.background(0x2050a0ff)\n"
           "  tx.text({bounds: [40, 60, 240, 78],\n"
@@ -95,13 +95,13 @@ static const lesson_t LESSONS[] = {
     .check=CHECK_CHANGED, .want="'HELLO'",
 },
 {
-    .title="色と場所を変える",
-    .body={"bounds は [左,上,右,下]",
-           "のドット位置。画面は横",
-           "240 縦135。color は文字",
-           "の色。数字を変えて、文字",
-           "を右下の赤にしてみよう。"},
-    .hint="赤は 0xff4040ff。下は135まで",
+    .title="文字を右下に動かす",
+    .body={"bounds は [左, 上, 右, 下]。",
+           "内蔵LCDは横240、縦135。",
+           "color を 0xff4040ff にする。",
+           "次に右下へ置いて見比べる。",
+           "例 [120, 95, 240, 130]"},
+    .hint="左上が (0, 0)。下に行くほど y が増える。",
     .code="kobako.kasane.replace(tx => {\n"
           "  tx.background(0x2050a0ff)\n"
           "  tx.text({bounds: [40, 60, 240, 78],\n"
@@ -112,34 +112,37 @@ static const lesson_t LESSONS[] = {
     .check=CHECK_CHANGED, .want="0xffffffff",
 },
 {
-    .title="ボタンで数える",
-    .body={"frame の係は画面が出てい",
-           "る間ずっと呼ばれ、b には",
-           "押されたキー。b & 0x4000",
-           "は Enter のこと。patch は",
-           "t の文字だけを書き換える。"},
-    .hint="Enter で数が増えれば合格",
+    .title="Enter でカウンターを進める",
+    .body={"frame は実行中に呼ばれる。",
+           "b & 0x4000 で Enter を調べる。",
+           "押すたびに n を1増やして、",
+           "patch で t の文字を更新。",
+           "実行中に Enter を押そう。"},
+    .hint="COUNT が増えたら Esc。t は用意してある。",
     .code="let n = 0\n"
           "globalThis.frame = (b) => {\n"
-          "  if (b & 0x4000) {\n"
-          "    n = n + 1\n"
-          "    kobako.kasane.patch(tx => t.setText(tx, 'COUNT ' + n))\n"
-          "    print('ENTER ' + n) } }\n",
+          "  if (!(b & 0x4000)) return\n"
+          "  n += 1\n"
+          "  kobako.kasane.patch(tx =>\n"
+          "    t.setText(tx, 'COUNT ' + n))\n"
+          "  print('ENTER ' + n)\n"
+          "}\n",
     .preload=true, .prelude=PRELUDE_T,
     .check=CHECK_PRINTS_PREFIX, .want="ENTER ",
 },
 {
-    .title="おまけ 日本語",
-    .body={"日本語もそのまま書けます。",
-           "font は字体で 'body' が",
-           "日本語向き。Ctrl+J で",
-           "かな入力（もう一度で戻る）",
-           "'こんにちは' を名前に。"},
-    .hint="そのまま実行でも合格",
+    .title="日本語のメッセージを書く",
+    .body={"font: 'body' で日本語を表示。",
+           "まず実行して挨拶を確認。",
+           "編集中は Ctrl+J でかな入力。",
+           "文字列を名前や好きな言葉に",
+           "変えて、もう一度実行しよう。"},
+    .hint="入力を英字に戻すにはもう一度 Ctrl+J。",
     .code="kobako.kasane.replace(tx => {\n"
           "  tx.background(0x2050a0ff)\n"
-          "  tx.text({bounds: [40, 60, 240, 78], font: 'body',\n"
-          "    color: 0xffffffff, text: 'こんにちは'})\n"
+          "  tx.text({bounds: [40, 60, 240, 78],\n"
+          "    font: 'body', color: 0xffffffff,\n"
+          "    text: 'こんにちは'})\n"
           "})\n"
           "globalThis.frame = () => {}\n",
     .preload=true, .prelude=NULL,
@@ -158,13 +161,13 @@ const lesson_t *lesson_at(unsigned index) {
 // The calls and numbers stay opaque however carefully a chapter explains them,
 // so they are also gathered where Tab can reach them from any chapter.
 static const char *const REFERENCE[LESSON_REF_ROWS] = {
-    "kobako.kasane の書き方",
-    "replace(tx=>{}) 描き直す",
-    "patch(tx=>{}) 一部だけ",
-    "tx.background(色) 背景",
-    "tx.text({...}) 文字",
-    "bounds [左,上,右,下]",
-    "色 0xRRGGBBff 画面240x135",
+    "Enter で編集、Ctrl+R で実行",
+    "print() はコンソールに出す",
+    "replace は画面を組み立てる",
+    "patch は一部を更新する",
+    "bounds は [左, 上, 右, 下]",
+    "色は 0xRRGGBBAA",
+    "実行を終えるには Esc",
 };
 
 const char *lesson_reference(unsigned row) {

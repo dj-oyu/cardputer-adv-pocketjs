@@ -64,3 +64,8 @@ int jpfont_draw(jpfont_id_t font, uint16_t *pixels, int strip_y, int rows,
 int jpfont_draw_clip(jpfont_id_t font, uint16_t *pixels, int strip_y, int rows,
                      int x, int y, const char *s, size_t len, uint16_t colour,
                      int x0, int x1);
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+int jpfont_draw_clip_width(jpfont_id_t font, uint16_t *pixels, int strip_y, int rows,
+                          int x, int y, const char *s, size_t len, uint16_t colour,
+                          int x0, int x1, int width);
+#endif

@@ -2,6 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "board.h"
+#include "msp2807.h"
+#if defined(MSP2807_HOME_ANIMATION) && defined(MSP2807_HOME_RATE_LAB)
+#include <sys/time.h>
+#endif
 #include "frame_bd.h"
 #include "disp.h"
 #include "freertos/FreeRTOS.h"
@@ -12,6 +16,7 @@
 #include "sound.h"
 #include "keymap.h"
 #include "editor.h"
+#include "epub_reader.h"
 #include "codeedit.h"
 #include "wifi_ui.h"
 #include "net_autosync.h"
@@ -133,6 +138,9 @@ static QueueHandle_t keys;
 static atomic_bool stop;
 static atomic_bool capture;
 static atomic_int diagnostic;
+#ifdef MSP2807_LAB
+static atomic_int msp2807_probe_requested;
+#endif
 #ifdef KASANE_MEGADEMO_TRACE
 // 'S': capture the next ticks' presents WITHOUT the full redraw 's' forces,
 // so the PIX rows are exactly the damage the ordinary path sent.
@@ -145,6 +153,13 @@ extern void vmtest_lifecycle_device(void);
 // it: the same byte is a menu direction on the home screen and a character
 // everywhere else.
 static atomic_bool text_screen;
+#ifdef MSP2807_HOME_RATE_LAB
+static atomic_bool home_rate_requested;
+#ifdef MSP2807_HOME_ANIMATION
+static atomic_uint home_rate_test_epoch;
+static atomic_int home_scene_test_request;
+#endif
+#endif
 #ifdef KOBAKO_HEAPPROBE
 // The argument of the last USB 'Q' (usb_stroke), read when it is dispatched.
 static char heapprobe_arg[24];
@@ -158,6 +173,46 @@ static uint32_t last_frame_us;
 // USB drives the home screen with single letters, but an editor needs the
 // bytes themselves so a host script can type at it. 0x1b closes either way.
 static bool usb_stroke(char c, keystroke_t *k) {
+#ifdef MSP2807_HOME_RATE_LAB
+#ifdef MSP2807_HOME_ANIMATION
+    /* The diagnostic host supplies the real UTC time for the clock preview. */
+    static int clock_digits = -1;
+    static uint64_t clock_epoch;
+    if (clock_digits >= 0) {
+        if ((c == '\n' || c == '\r') && clock_digits == 10 &&
+            clock_epoch >= 946684800 && clock_epoch <= UINT32_MAX) {
+            atomic_store(&home_rate_test_epoch, (unsigned)clock_epoch);
+            clock_digits = -1;
+        } else if (c >= '0' && c <= '9' && clock_digits < 10) {
+            clock_epoch = clock_epoch * 10 + (c - '0');
+            ++clock_digits;
+        } else {
+            clock_digits = -1;
+        }
+        return false;
+    }
+    if (c == 'T' && !atomic_load(&text_screen)) {
+        clock_digits = 0;
+        clock_epoch = 0;
+        return false;
+    }
+    if ((c == 'G' || c == 'Y') && !atomic_load(&text_screen)) {
+        atomic_store(&home_scene_test_request, c);
+        return false;
+    }
+#endif
+    if (c == 'Z' && !atomic_load(&text_screen)) {
+        atomic_store(&home_rate_requested, true);
+        return false;
+    }
+#endif
+#ifdef MSP2807_LAB
+    if ((c == 'n' || c == 'N' || c == 'O' || c == 'p' || c == 'o' || c == 'x' ||
+         c == 'X' || c == 'Y') && !atomic_load(&text_screen)) {
+        atomic_store(&msp2807_probe_requested, c);
+        return false;
+    }
+#endif
 #if defined(KASANE_D6_VIDEO_OVERLAY_PROBE) && defined(KASANE_P5_NOTICE_PROBE)
     /* Dedicated D6 aliases precede other diagnostic and guest USB handlers. */
     if(c=='U'||c=='I') {
@@ -792,6 +847,7 @@ static const screen_ops_t SCREENS[SCREEN_COUNT]={
         .wants_run=tutorial_wants_run, .prelude=tutorial_prelude,
         .ended=tutorial_ran,
         .run_release=tutorial_run_release, .run_restore=tutorial_run_restore,
+        .repaint_all=tutorial_repaint_all,
         .frame_ms=16, .takes_text=true,
     },
     // Nothing on this screen animates; it repaints when a key or the sync task
@@ -947,6 +1003,11 @@ static void begin_run(const char *app_id, const char *prelude, size_t prelude_le
     // screen started holds about 48 KB while the radio is up; the guest below,
     // or the resume of a kept one, is built only after it has given that back.
     // A no-op when no sync is running, which is nearly always.
+    msp2807_home_pause();
+#ifdef MSP2807_HOME_ANIMATION
+    if(owner==SCREEN_CODE) code_freeze_external();
+    if(owner==SCREEN_TUTORIAL) tutorial_present_reference();
+#endif
     net_autosync_yield("app");
     // A kept app is resumed by opening it again from the menu (sec.8-4); any
     // other start ends it first -- stop("evict") is its last chance to save --
@@ -1323,6 +1384,45 @@ static void ui_task(void *arg) {
         /* App teardown can time out while an SD read is in progress. Reap its
          * acknowledged lease even when HOME has no guest turns to pump. */
         kobako_video_sd_stream_reap();
+#ifdef MSP2807_HOME_RATE_LAB
+#ifdef MSP2807_HOME_ANIMATION
+        const unsigned clock_epoch = atomic_exchange(&home_rate_test_epoch, 0);
+        if (clock_epoch && !running && screen == SCREEN_HOME) {
+            const struct timeval wall = {.tv_sec = clock_epoch};
+            if (settimeofday(&wall, NULL) == 0) {
+                ESP_LOGI("msp2807", "CLOCK_TEST_SET utc=%u", clock_epoch);
+            }
+        }
+        const int external_test = atomic_exchange(&home_scene_test_request, 0);
+        if (external_test && !running && screen == SCREEN_HOME &&
+            !overlay_running() && !overlay_starting()) {
+            if (external_test == 'G') shell_change_background(1);
+            else msp2807_home_scene_check();
+        }
+#endif
+        if (atomic_exchange(&home_rate_requested, false)) {
+            if (!running && screen == SCREEN_HOME && !overlay_running() && !overlay_starting()) {
+                msp2807_home_rate_start();
+            } else {
+                ESP_LOGW("msp2807", "RATE_BUSY");
+            }
+        }
+#endif
+#ifdef MSP2807_LAB
+        const int msp_request = atomic_exchange(&msp2807_probe_requested, 0);
+        if (msp_request) {
+            if (!running && screen == SCREEN_HOME && !overlay_running() && !overlay_starting()) {
+                if (msp_request == 'X' || msp_request == 'Y') msp2807_probe_signal(msp_request == 'Y');
+                else if (msp_request == 'x') msp2807_probe_split();
+                else if (msp_request == 'o') msp2807_probe_picture();
+                else if (msp_request == 'p') msp2807_probe_clock();
+                else if (msp_request == 'n') msp2807_probe_run();
+                else msp2807_probe_live(msp_request == 'N');
+            } else {
+                ESP_LOGW("msp2807", "MSP_PROBE_DONE busy=1");
+            }
+        }
+#endif
 #ifdef KASANE_PROC_DEVICE_PROBE
         if(!running&&screen==SCREEN_HOME&&atomic_exchange(&proc_probe_requested,false)){
             ksn_proc_device_probe_run();
@@ -1517,7 +1617,10 @@ static void ui_task(void *arg) {
                 // The overlay's start is gated on free heap and a refusal
                 // sticks until the person re-arms it, so a radio that happened
                 // to be up at that moment must not be what it measures.
-                if(overlay_starting()) net_autosync_yield("overlay");
+                if(overlay_starting()) {
+                    msp2807_home_pause();
+                    net_autosync_yield("overlay");
+                }
                 overlay_tick(last_frame_us);
             }
             if(transition_pending()) { vTaskDelay(1);continue; }
@@ -1592,6 +1695,9 @@ static void ui_task(void *arg) {
 #endif
             if(test && !running && screen==SCREEN_HOME) {
                 if(!overlay_release()) { deferred_diagnostic=test;continue; }
+#ifdef MSP2807_HOME_ANIMATION
+                msp2807_home_pause();
+#endif
                 owner=SCREEN_HOME;
                 // A diagnostic normally runs as the default app. The two app
                 // letters must not: the manifest decides which capabilities are
@@ -1805,6 +1911,7 @@ void app_main(void) {
     { extern void ble_probe(void); ble_probe(); }
 #endif
     ESP_ERROR_CHECK(board_init());
+    msp2807_home_init();
     nvs_init();
     // Before shell_init(), which loads the AUTO TIME SYNC row into it.
     net_autosync_init();

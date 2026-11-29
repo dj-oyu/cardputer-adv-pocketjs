@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "../hal/msp2807.h"
 
 // What a home-screen background is, as one row of a table.
 //
@@ -37,4 +38,5 @@ typedef struct {
     void (*overlay)(uint16_t *strip, int y, int height);
     // Passed to prepare() unchanged. Meaningless to a scene that ignores it.
     unsigned variant;
+    msp2807_scene external_scene;
 } scene_ops_t;

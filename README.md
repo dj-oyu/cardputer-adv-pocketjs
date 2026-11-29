@@ -39,6 +39,10 @@ SDKはESP-IDF 6.0.1を使います。
 
 保存失敗時の未保存表示、空文書の再読込、強制停止・入力キューの扱いには未解決事項があります。[docs/platform/backlog.md](docs/platform/backlog.md)を参照してください。
 
+### MSP2807 外部LCD
+
+MSP2807をEXTに接続した構成では、`idf.py -B build_msp2807 -D MSP2807_HOME_DISPLAY=ON build` で外部表示を有効にできます。ホームでは独立した背景を表示し、PLAYGROUNDではソース、TUTORIALでは課題と見本を外部に表示します。EPUB Readerで本を開いてEnterを押すと本文の表示先を切り替えられます。
+
 ## プラットフォームの方針
 
 - 対象はCardputer ADV（ESP32-S3FN8、240×135 LCD）。PSRAMなしのメモリ予算で検証します。

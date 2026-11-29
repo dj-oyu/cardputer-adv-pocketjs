@@ -12,6 +12,9 @@
 #include "jslex.h"
 #include "esp_log.h"
 #include "fonts.h"
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+#include "msp2807.h"
+#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,7 +68,36 @@ static code_state_t state;
 // 8 px rows, so four of them fit the 33 px between the code and the footer.
 #define CONSOLE_ROWS 4
 // The text column: everything right of the line numbers.
-#define TEXT_W   (LCD_W-GUTTER)
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+#define CODE_DUAL_DISPLAY 1
+enum { EXT_ROWS = MSP2807_BANDS, EXT_GUTTER = 30 };
+#define MAX_VIEW_ROWS EXT_ROWS
+static bool dual_display;
+static bool external_valid;
+static uint32_t external_shown[EXT_ROWS];
+#else
+#define MAX_VIEW_ROWS VIEW_ROWS
+#define dual_display false
+#endif
+
+static int source_width(void) {
+#ifdef CODE_DUAL_DISPLAY
+    if(dual_display) return MSP2807_WIDTH;
+#endif
+    return LCD_W;
+}
+static int source_rows(void) {
+#ifdef CODE_DUAL_DISPLAY
+    if(dual_display) return EXT_ROWS;
+#endif
+    return VIEW_ROWS;
+}
+static int source_gutter(void) {
+#ifdef CODE_DUAL_DISPLAY
+    if(dual_display) return EXT_GUTTER;
+#endif
+    return GUTTER;
+}
 // Scroll in bands rather than by one column. A margin alone still moves the
 // view on every keystroke once the cursor is parked at the edge, which is the
 // jitter that makes a scrolling editor unreadable; jumping a band puts the
@@ -163,11 +195,18 @@ static void open_slot(unsigned which, const char *seed, size_t seed_len) {
 }
 
 void code_open(void) {
+#ifdef CODE_DUAL_DISPLAY
+    dual_display=msp2807_surface_ready();
+    external_valid=false;
+#endif
     snprintf(label,sizeof(label),"JS");
     open_slot(SRC_SLOT_USER,TEMPLATE,sizeof(TEMPLATE)-1);
 }
 
 void code_open_lesson(unsigned lesson, const char *seed, size_t seed_len) {
+#ifdef CODE_DUAL_DISPLAY
+    dual_display=false;
+#endif
     snprintf(label,sizeof(label),"T%u",(lesson+1)%100u);
     open_slot(SRC_SLOT_LESSON+lesson,seed,seed_len);
     // A chapter tells the learner to type the line and press Ctrl+R, and that
@@ -256,8 +295,9 @@ static int caret_cell(void) {
 // screen to keep it on, which is what makes it host-testable.
 static void follow_cursor(void) {
     size_t line=cursor_line();
+    const size_t rows=source_rows();
     if(line<top_line) top_line=line;
-    else if(line>=top_line+VIEW_ROWS) top_line=line-VIEW_ROWS+1;
+    else if(line>=top_line+rows) top_line=line-rows+1;
 
     size_t ls=line_start(doc.cursor);
     int cx=glyph_width(text+ls,doc.cursor-ls), cw=caret_cell();
@@ -268,7 +308,7 @@ static void follow_cursor(void) {
         left_px-=HSCROLL_BAND;
         if(left_px<0) left_px=0;
     }
-    while(cx+cw-left_px>TEXT_W-HSCROLL_EDGE) left_px+=HSCROLL_BAND;
+    while(cx+cw-left_px>source_width()-source_gutter()-HSCROLL_EDGE) left_px+=HSCROLL_BAND;
 }
 
 // ---- keys -----------------------------------------------------------------
@@ -277,12 +317,10 @@ static void do_save(void) {
     bool written=srcstore_save(slot,text,doc.len);
     snprintf(notice,sizeof(notice),written?"SAVED %u B":"SAVE FAILED",
              (unsigned)doc.len);
-    doc.changed=false; stored=true;
-    // Only a save that reached flash retires the draft. `changed` is cleared
-    // either way, which is the known defect in docs/platform/backlog.md item 2
-    // and not this change's to fix -- but dropping the parked copy on a failed
-    // write would turn that display bug into a lost document.
-    if(written) srcstore_draft_clear();
+    if(written) {
+        doc.changed=false; stored=true;
+        srcstore_draft_clear();
+    }
     sound_play(1);
 }
 
@@ -293,8 +331,12 @@ static void do_run(void) {
     // reloaded from flash afterwards, so a seed that was never written would
     // come back as an empty document.
     if(doc.changed || !stored) {
-        // Same rule as do_save(): the draft goes only when the record is in.
-        if(srcstore_save(slot,text,doc.len)) srcstore_draft_clear();
+        // The run releases the editor buffer, so a failed save must leave it open.
+        if(!srcstore_save(slot,text,doc.len)) {
+            snprintf(notice,sizeof(notice),"SAVE FAILED");
+            return;
+        }
+        srcstore_draft_clear();
         doc.changed=false; stored=true;
     }
     state=CODE_RUNNING;
@@ -436,16 +478,16 @@ static int strip_y, strip_h;
 // ink. This is a byte cap, not an array bound: the span table is unchanged, so
 // it costs no BSS.
 #define ROW_BYTES_MAX 256
-static uint8_t span_len[VIEW_ROWS][SPANS_PER_ROW];
-static uint8_t span_kind[VIEW_ROWS][SPANS_PER_ROW];
-static uint8_t span_n[VIEW_ROWS];
-static uint16_t row_off[VIEW_ROWS];   // SRC_MAX is 8192, so 16 bits reach it
+static uint8_t span_len[MAX_VIEW_ROWS][SPANS_PER_ROW];
+static uint8_t span_kind[MAX_VIEW_ROWS][SPANS_PER_ROW];
+static uint8_t span_n[MAX_VIEW_ROWS];
+static uint16_t row_off[MAX_VIEW_ROWS];   // SRC_MAX is 8192, so 16 bits reach it
 // Where row_off[] sits, in pixels from the start of its line, and how far into
 // the line the collector has walked. Both are pixels because the pen is: the
 // bytes the collector skipped still moved it right.
-static int row_x[VIEW_ROWS];
-static int row_px[VIEW_ROWS];
-static uint16_t row_kept[VIEW_ROWS];
+static int row_x[MAX_VIEW_ROWS];
+static int row_px[MAX_VIEW_ROWS];
+static uint16_t row_kept[MAX_VIEW_ROWS];
 
 static void span_reset(void) {
     memset(span_n,0,sizeof(span_n));
@@ -476,7 +518,7 @@ static void span_collect(void *user_data, unsigned line,
     unsigned base=*(unsigned*)user_data;
     if(line<base) return;
     unsigned row=line-base;
-    if(row>=VIEW_ROWS) return;
+    if(row>=(unsigned)source_rows()) return;
     while(length) {
         size_t take=span_chop(off,length>255?255:length,length);
         if(!take) return;
@@ -485,7 +527,7 @@ static void span_collect(void *user_data, unsigned line,
             row_px[row]+=w; off+=take; length-=take;
             continue;
         }
-        if(row_px[row]-left_px>=TEXT_W) return;   // and past its right edge
+        if(row_px[row]-left_px>=source_width()-source_gutter()) return;
         if(row_kept[row]>=ROW_BYTES_MAX) return;
         if(row_kept[row]+take>ROW_BYTES_MAX) {
             take=span_chop(off,ROW_BYTES_MAX-row_kept[row],length);
@@ -568,6 +610,15 @@ static int glyph_width(const char *s, size_t n) {
     return (int)(jpfont_ready(JPFONT_TEXT) ? jpfont_width(JPFONT_TEXT,s,n) : 6*n);
 }
 
+static int draw_source_text(int x, int y, const char *s, size_t n, uint16_t ink) {
+#ifdef CODE_DUAL_DISPLAY
+    if(dual_display)
+        return jpfont_draw_clip_width(JPFONT_TEXT,strip,strip_y,strip_h,x,y,s,n,ink,
+                                     EXT_GUTTER,MSP2807_WIDTH,MSP2807_WIDTH);
+#endif
+    return jpfont_draw_clip(JPFONT_TEXT,strip,strip_y,strip_h,x,y,s,n,ink,GUTTER,LCD_W);
+}
+
 // The caret, and over it whatever the IME is composing. A reading being
 // converted lives in the engine, not in the buffer, so it has to be drawn
 // where it will land: without this the whole of "Kanji" stays invisible until
@@ -576,11 +627,11 @@ static void draw_caret(int x,int y,size_t line_at) {
     size_t plen=0;
     const char *pre=ime?ime_preedit(ime,&plen):NULL;
     int cx=x+glyph_width(text+line_at,doc.cursor-line_at);
+    const int width=source_width();
     if(plen && jpfont_ready(JPFONT_TEXT)) {
         int pw=(int)jpfont_width(JPFONT_TEXT,pre,plen);
-        paint_fill(cx,y,pw<LCD_W-cx?pw:LCD_W-cx,LINE_H,board_rgb(18,34,54));
-        jpfont_draw_clip(JPFONT_TEXT,strip,strip_y,strip_h,cx,y,pre,plen,
-                         colour.accent,GUTTER,LCD_W);
+        paint_fill(cx,y,pw<width-cx?pw:width-cx,LINE_H,board_rgb(18,34,54));
+        draw_source_text(cx,y,pre,plen,colour.accent);
         cx+=pw;
     }
     if(vim_mode(&vim)!=VIM_NORMAL || plen) { paint_fill(cx,y,1,LINE_H,colour.caret); return; }
@@ -593,10 +644,9 @@ static void draw_caret(int x,int y,size_t line_at) {
         while(doc.cursor+n<doc.len && utf8_is_cont(text[doc.cursor+n])) n++;
     }
     int w=n?glyph_width(text+doc.cursor,n):5;
-    paint_fill(cx,y,w<LCD_W-cx?w:LCD_W-cx,LINE_H,colour.caret);
+    paint_fill(cx,y,w<width-cx?w:width-cx,LINE_H,colour.caret);
     if(n && jpfont_ready(JPFONT_TEXT))
-        jpfont_draw_clip(JPFONT_TEXT,strip,strip_y,strip_h,cx,y,text+doc.cursor,n,
-                         colour.ground,GUTTER,LCD_W);
+        draw_source_text(cx,y,text+doc.cursor,n,colour.ground);
 }
 
 // The six visible rows, worked out once per repaint. This used to be walked
@@ -608,13 +658,14 @@ typedef struct {
     size_t line;        // 0-based line number
     size_t at, end;     // its bytes, without the newline
 } vrow_t;
-static vrow_t vrow[VIEW_ROWS];
+static vrow_t vrow[MAX_VIEW_ROWS];
 
 static void rows_prepare(void) {
-    for(int r=0;r<VIEW_ROWS;r++) vrow[r].used=false;
+    const int rows=source_rows();
+    for(int r=0;r<rows;r++) vrow[r].used=false;
     size_t i=0, line=0;
     while(line<top_line && i<doc.len) { if(text[i]=='\n') line++; i++; }
-    for(int r=0;r<VIEW_ROWS && i<=doc.len;r++,line++) {
+    for(int r=0;r<rows && i<=doc.len;r++,line++) {
         size_t end=line_end(i);
         vrow[r]=(vrow_t){.used=true,.line=line,.at=i,.end=end};
         if(end>=doc.len) break;
@@ -625,68 +676,74 @@ static void rows_prepare(void) {
 static void draw_row(int row) {
     if(!vrow[row].used) return;
     int y=VIEW_TOP+row*LINE_H;
+    const int gutter=source_gutter(), width=source_width();
+#ifdef CODE_DUAL_DISPLAY
+    if(dual_display) {
+        y=row*MSP2807_BAND_H+2;
+        if(vrow[row].line==caret_line)
+            paint_fill(0,y-2,width,MSP2807_BAND_H,board_rgb(12,22,37));
+    }
+#endif
     char num[8];
-    snprintf(num,sizeof(num),"%3u",(unsigned)vrow[row].line+1);
+    snprintf(num,sizeof(num),dual_display?"%4u":"%3u",(unsigned)vrow[row].line+1);
     paint_ascii(2,y+2,num,vrow[row].line==caret_line?colour.accent:colour.rule);
     // The one thing that says the line continues off to the left. Without it a
     // scrolled view and a short line are the same picture.
-    if(left_px) paint_fill(GUTTER-2,y,1,LINE_H,colour.accent);
+    if(left_px) paint_fill(gutter-2,y,1,LINE_H,colour.accent);
 
     // Everything below draws with the pen left of the column when scrolled, so
     // the clip is what keeps a half-visible glyph off the line numbers.
-    paint_clip(GUTTER,LCD_W);
+    paint_clip(gutter,width);
     // row_x is where the first kept run sits in its line; everything before it
     // was skipped by the collector, not drawn off the left edge, so the pen
     // starts there rather than at the start of the line.
-    int x=GUTTER-left_px+row_x[row];
+    int x=gutter-left_px+row_x[row];
     size_t at=span_n[row]?row_off[row]:vrow[row].at;
-    for(unsigned sp=0;sp<span_n[row] && x<LCD_W;sp++) {
+    for(unsigned sp=0;sp<span_n[row] && x<width;sp++) {
         size_t n=span_len[row][sp];
         uint16_t c=colour.span[span_kind[row][sp]];
         if(jpfont_ready(JPFONT_TEXT))
-            x=jpfont_draw_clip(JPFONT_TEXT,strip,strip_y,strip_h,x,y,text+at,n,c,
-                               GUTTER,LCD_W);
+            x=draw_source_text(x,y,text+at,n,c);
         else {
-            char flat[32];
-            size_t m=n<sizeof(flat)-1?n:sizeof(flat)-1;
-            memcpy(flat,text+at,m); flat[m]=0;
-            paint_ascii(x,y+2,flat,c); x+=6*(int)m;
+            char flat[ROW_BYTES_MAX+1];
+            memcpy(flat,text+at,n); flat[n]=0;
+            paint_ascii(x,y+2,flat,c); x+=6*(int)n;
         }
         at+=n;
     }
     if(vrow[row].line==caret_line &&
        doc.cursor>=vrow[row].at && doc.cursor<=vrow[row].end)
-        draw_caret(GUTTER-left_px,y,vrow[row].at);
-    paint_clip(0,LCD_W);
+        draw_caret(gutter-left_px,y,vrow[row].at);
+    paint_clip(0,width);
 }
 
 // Candidates while converting, otherwise what the last run said: its exception
 // if it threw, else the lines it printed.
-static void draw_console(void) {
-    paint_fill(0,CONSOLE_TOP-2,LCD_W,1,colour.rule);
+static void draw_console(int top, unsigned max_rows) {
+    paint_fill(0,top-2,LCD_W,1,colour.rule);
     int ncand=ime?ime_cand_count(ime):0, sel=ime?ime_sel(ime):-1;
     const char *failure=jsconsole_error();
     if(ncand>0 && sel>=0 && jpfont_ready(JPFONT_TEXT)) {
         char tag[16];
         snprintf(tag,sizeof(tag),"%u/%u",
                  (unsigned)(sel+1)%1000u,(unsigned)ncand%1000u);
-        paint_ascii(4,CONSOLE_TOP+2,tag,colour.dim);
+        paint_ascii(4,top+2,tag,colour.dim);
         int cx=44;
         for(int c=sel;c<ncand && cx<LCD_W-16;c++) {
             size_t clen=0;
             const char *cand=ime_cand(ime,c,&clen);
             if(!cand) break;
-            cx=jpfont_draw(JPFONT_TEXT,strip,strip_y,strip_h,cx,CONSOLE_TOP,cand,clen,
+            cx=jpfont_draw(JPFONT_TEXT,strip,strip_y,strip_h,cx,top,cand,clen,
                            c==sel?colour.ink:colour.dim);
             cx+=6;
         }
         return;
     }
-    if(failure) { small_text(4,CONSOLE_TOP,failure,strlen(failure),colour.warn); return; }
-    unsigned n=jsconsole_count(), rows=n<CONSOLE_ROWS?n:CONSOLE_ROWS;
+    if(failure) { small_text(4,top,failure,strlen(failure),colour.warn); return; }
+    unsigned n=jsconsole_count(), rows=n<max_rows?n:max_rows;
     for(unsigned r=0;r<rows;r++) {
         const char *line=jsconsole_line(n-rows+r);
-        small_text(4,CONSOLE_TOP+(int)r*8,line,strlen(line),colour.dim);
+        small_text(4,top+(int)r*8,line,strlen(line),colour.dim);
     }
 }
 
@@ -885,14 +942,12 @@ static uint32_t hband_footer(void) {
 
 static void draw_band(int band) {
     if(band==BAND_HEADER)       draw_header();
-    else if(band==BAND_CONSOLE) draw_console();
+    else if(band==BAND_CONSOLE) draw_console(CONSOLE_TOP,CONSOLE_ROWS);
     else if(band==BAND_FOOTER)  draw_footer();
     else                        draw_row(band-BAND_ROW);
 }
 
-void code_draw(void) {
-    dirty=false;
-    strip=board_strip();
+static void prepare_editor_view(void) {
     ime = skk_session_ready() ? skk_session() : NULL;
     caret_line=cursor_line();
     colour=(palette_t){
@@ -917,7 +972,84 @@ void code_draw(void) {
     // change with its own measurement.
     span_reset();
     unsigned base=(unsigned)top_line;
-    jslex_scan(text,doc.len,base,base+VIEW_ROWS-1,span_collect,&base);
+    jslex_scan(text,doc.len,base,base+source_rows()-1,span_collect,&base);
+}
+
+#ifdef CODE_DUAL_DISPLAY
+static void draw_external_strip(uint16_t *pixels, int y, int rows) {
+    strip=pixels; strip_y=y; strip_h=rows;
+    paint_begin_width(pixels,y,rows,MSP2807_WIDTH);
+    for(int i=0;i<MSP2807_WIDTH*rows;i++) pixels[i]=colour.ground;
+    draw_row(y/MSP2807_BAND_H);
+}
+
+static bool present_external_source(void) {
+    uint32_t now[EXT_ROWS], damage=0;
+    for(int row=0;row<EXT_ROWS;row++) {
+        now[row]=hband_row(row);
+        if(!external_valid || now[row]!=external_shown[row]) damage|=1u<<row;
+    }
+    if(!damage) return true;
+    if(!msp2807_present_bands(damage,draw_external_strip)) {
+        dual_display=false;
+        follow_cursor();
+        code_repaint_all();
+        return false;
+    }
+    memcpy(external_shown,now,sizeof now);
+    external_valid=true;
+    return true;
+}
+
+void code_freeze_external(void) {
+    if(!dual_display || state!=CODE_RUNNING) return;
+    prepare_editor_view();
+    if(present_external_source()) ESP_LOGI("code","EXT HOLD");
+}
+
+static void draw_input_status(void) {
+    paint_ascii(5,4,"PLAYGROUND",colour.accent);
+    paint_ascii(155,4,doc.changed||!stored?"UNSAVED":"SAVED",
+                doc.changed||!stored?colour.warn:colour.dim);
+    paint_fill(0,14,LCD_W,1,colour.rule);
+
+    char position[32];
+    unsigned column=1;
+    for(size_t at=line_start(doc.cursor);at<doc.cursor;at++)
+        column+=!utf8_is_cont(text[at]);
+    snprintf(position,sizeof(position),"LINE %u  COL %u  %uB",(unsigned)caret_line+1,column,(unsigned)doc.len);
+    paint_ascii(5,22,position,colour.ink);
+    if(notice[0]) small_text(5,36,notice,strlen(notice),colour.accent);
+    paint_ascii(5,52,ime&&ime_cand_count(ime)>0?"CONVERSION":"CONSOLE",colour.dim);
+    draw_console(64,JSC_LINES);
+    draw_footer();
+}
+
+static void present_input_status(void) {
+    strip=board_strip();
+    for(strip_y=0;strip_y<LCD_H;strip_y+=STRIP_H) {
+        strip_h=LCD_H-strip_y<STRIP_H?LCD_H-strip_y:STRIP_H;
+        paint_begin(strip,strip_y,strip_h);
+        for(int i=0;i<LCD_W*strip_h;i++) strip[i]=colour.ground;
+        draw_input_status();
+        ESP_ERROR_CHECK(board_present(strip_y,strip_h,strip));
+    }
+}
+#endif
+
+void code_draw(void) {
+    dirty=false;
+    prepare_editor_view();
+#ifdef CODE_DUAL_DISPLAY
+    if(dual_display) {
+        if(present_external_source()) {
+            present_input_status();
+            return;
+        }
+        prepare_editor_view();
+    }
+#endif
+    strip=board_strip();
 
     uint32_t now[BAND_COUNT], damage=0;
     now[BAND_HEADER]=hband_header();

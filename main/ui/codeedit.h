@@ -25,6 +25,9 @@ bool code_key(const keystroke_t *k);
 
 bool code_dirty(void);
 void code_draw(void);
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+void code_freeze_external(void);
+#endif
 
 // Forget what the panel is believed to be showing, so the next code_draw()
 // sends every strip. Required before a capture -- board_capture prints only

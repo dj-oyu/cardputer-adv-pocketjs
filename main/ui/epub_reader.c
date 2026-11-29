@@ -1,6 +1,7 @@
 #include "epub_reader.h"
 #include "epub.h"
 #include "jpfont.h"
+#include "msp2807.h"
 #include "paint.h"
 #include "pickmodal.h"
 #include "rgb565_fill.h"
@@ -18,8 +19,8 @@
 #include <sys/stat.h>
 
 enum {
-    BOOK_ROWS = 7, LINE_BYTES = 112, LINE_HEIGHT = 14,
-    PAGE_TOP = 19, PAGE_LEFT = 13, PAGE_COLS = LCD_W - 2 * PAGE_LEFT,
+    BOOK_ROWS = 15, LINE_BYTES = 112, LINE_HEIGHT = 14,
+    PAGE_TOP = 19, PAGE_LEFT = 13, PAGE_COLS_WIDE = 294, PAGE_COLS_SMALL = 214,
     CODE_LEFT = 6, CODE_TAB = 4
 };
 
@@ -44,7 +45,7 @@ static struct {
     uint16_t code_rows, wrapped_rows;
     const char *notice;
     epub_result_t problem;
-    bool literal, dirty;
+    bool wide, literal, dirty, external_dirty;
 } reader;
 
 static const char *const TAG = "epub";
@@ -77,14 +78,26 @@ static const epub_glyph_t *extra_glyph(uint32_t cp) {
     return NULL;
 }
 
+static bool external_ready(void) {
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+    return msp2807_surface_ready();
+#else
+    return false;
+#endif
+}
+
 static bool is_book(const char *name, size_t n) {
     return n > 5 && strcasecmp(name + n - 5, ".epub") == 0;
+}
+
+static void mark_dirty(void) {
+    reader.dirty = reader.external_dirty = true;
 }
 
 static void sd_failure(void) {
     sd_media_note_error(ESP_ERR_TIMEOUT);
     reader.notice = "SD read failed - Enter to retry";
-    reader.dirty = true;
+    mark_dirty();
 }
 
 static bool join_path(char out[SD_FSPATH_MAX], const char *name) {
@@ -166,7 +179,7 @@ static void library(void) {
     };
     pickmodal_open(&reader.picker, &config);
     if (reader.notice) reader.picker.cfg.empty = reader.notice;
-    reader.dirty = true;
+    mark_dirty();
     ESP_LOGI(TAG, "LIBRARY ready=%d rows=%u", sd_media()->state == SD_MEDIA_READY,
              reader.picker.count);
 }
@@ -230,14 +243,16 @@ static void compose_page(void) {
     reader.mark.offset = position();
     reader.lines_used = 0;
     reader.code_rows = reader.wrapped_rows = 0;
-    for (unsigned row = 0; row < BOOK_ROWS && (reader.next || reader.carry_len); row++) {
+    const unsigned rows = reader.wide ? BOOK_ROWS : 7;
+    const int width = reader.wide ? PAGE_COLS_WIDE : PAGE_COLS_SMALL;
+    for (unsigned row = 0; row < rows && (reader.next || reader.carry_len); row++) {
         char *line = reader.lines[row];
         size_t len = reader.carry_len, gap = 0;
         int x = len ? reader.carry_width : 0, gap_x = 0;
         if (len) memcpy(line, reader.carry, len);
         else while (!reader.literal && (reader.next == ' ' || reader.next == '\n')) consume();
         const bool code = reader.literal;
-        const int available = PAGE_COLS - (code ? CODE_LEFT : 0);
+        const int available = width - (code ? CODE_LEFT : 0);
         if (code) {
             reader.code_rows |= 1u << row;
             if (reader.code_x) reader.wrapped_rows |= 1u << row;
@@ -283,7 +298,7 @@ static void compose_page(void) {
         if (len || code) reader.lines_used = row + 1;
     }
     reader.problem = epub_result(reader.book);
-    reader.dirty = true;
+    mark_dirty();
 }
 
 static bool more_text(void) {
@@ -309,9 +324,9 @@ static bool reset_chapter(unsigned chapter) {
 }
 
 static void announce_page(void) {
-    ESP_LOGI(TAG, "PAGE chapter=%u page=%u offset=%lu lines=%u result=%d",
+    ESP_LOGI(TAG, "PAGE chapter=%u page=%u offset=%lu lines=%u wide=%d result=%d",
              (unsigned)reader.mark.chapter + 1, reader.page + 1, (unsigned long)reader.mark.offset,
-             reader.lines_used, reader.problem);
+             reader.lines_used, reader.wide, reader.problem);
 }
 
 static void present_chapter(unsigned chapter, uint32_t target) {
@@ -328,7 +343,7 @@ static void present_chapter(unsigned chapter, uint32_t target) {
         release_book();
         sd_failure();
     }
-    reader.dirty = true;
+    mark_dirty();
 }
 
 static void present_readable(int chapter, int direction, uint32_t target) {
@@ -388,11 +403,13 @@ static void open_selection(void) {
     reader.lines_used = 0;
     bool resume = saved.key == key && saved.size == size &&
                   saved.chapter < epub_chapter_count(reader.book);
+    reader.wide = external_ready();
     ESP_LOGI(TAG, "OPEN chapters=%u", epub_chapter_count(reader.book));
     present_readable(resume ? (int)saved.chapter : 0, 1, resume ? saved.offset : 0);
 }
 
 void epub_reader_open(void) {
+    reader.wide = external_ready();
     strcpy(reader.dir, SD_MOUNT_POINT);
     library();
 }
@@ -411,7 +428,7 @@ static bool library_key(const keystroke_t *key) {
     } else if (key->nav == KEY_ENTER) {
         if (sd_media()->state != SD_MEDIA_READY || !pickmodal_current(&reader.picker)) library();
         else open_selection();
-        reader.dirty = true;
+        mark_dirty();
     } else {
         pickmodal_key(&reader.picker, key);
     }
@@ -425,6 +442,13 @@ bool epub_reader_key(const keystroke_t *key) {
         case KEY_BACK:
             epub_reader_close();
             library();
+            break;
+        case KEY_ENTER:
+            if (external_ready()) {
+                reader.wide = !reader.wide;
+                present_chapter(chapter, reader.mark.offset);
+                announce_page();
+            }
             break;
         case KEY_RIGHT:
             if (more_text() && reader.problem == EPUB_OK) {
@@ -463,12 +487,17 @@ bool epub_reader_dirty(void) {
     return reader.dirty || (!reader.book && reader.picker.dirty);
 }
 
-static int font_run(uint16_t *pixels, int y, int rows, int x, int top,
+static int font_run(uint16_t *pixels, int y, int rows, int width, int x, int top,
                     const char *s, size_t len, uint16_t ink) {
-    const int right = LCD_W - PAGE_LEFT;
+    const int right = width - PAGE_LEFT;
     if (jpfont_ready(JPFONT_TEXT)) {
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+        return jpfont_draw_clip_width(JPFONT_TEXT, pixels, y, rows, x, top,
+                                      s, len, ink, PAGE_LEFT, right, width);
+#else
         return jpfont_draw_clip(JPFONT_TEXT, pixels, y, rows, x, top,
-                               s, len, ink, PAGE_LEFT, right);
+                                s, len, ink, PAGE_LEFT, right);
+#endif
     }
     for (size_t i = 0; i < len && x < right;) {
         size_t advance;
@@ -481,18 +510,18 @@ static int font_run(uint16_t *pixels, int y, int rows, int x, int top,
     return x;
 }
 
-static void text(uint16_t *pixels, int y, int rows, int x, int top,
+static void text(uint16_t *pixels, int y, int rows, int width, int x, int top,
                  const char *s, uint16_t ink) {
     int cell_height = jpfont_cell_h(JPFONT_TEXT);
     if (cell_height < 10) cell_height = 10; // Supplemental glyphs reach ten rows.
     if (top >= y + rows || top + cell_height <= y) return;
     size_t len = strlen(s), start = 0;
-    for (size_t i = 0; i < len && x < LCD_W - PAGE_LEFT;) {
+    for (size_t i = 0; i < len && x < width - PAGE_LEFT;) {
         size_t advance;
         uint32_t cp = utf8_decode(s, len, i, &advance);
         const epub_glyph_t *extra = extra_glyph(cp);
         if (extra) {
-            if (i > start) x = font_run(pixels, y, rows, x, top, s + start, i - start, ink);
+            if (i > start) x = font_run(pixels, y, rows, width, x, top, s + start, i - start, ink);
             for (unsigned gy = 0; gy < sizeof(extra->rows) / sizeof(extra->rows[0]); gy++) {
                 if (top + (int)gy < y || top + (int)gy >= y + rows) continue;
                 for (unsigned gx = 0; gx < extra->advance; gx++)
@@ -504,8 +533,8 @@ static void text(uint16_t *pixels, int y, int rows, int x, int top,
         }
         i += advance;
     }
-    if (start < len && x < LCD_W - PAGE_LEFT)
-        font_run(pixels, y, rows, x, top, s + start, len - start, ink);
+    if (start < len && x < width - PAGE_LEFT)
+        font_run(pixels, y, rows, width, x, top, s + start, len - start, ink);
 }
 
 static void page_status(int y, int rows, int top, uint16_t color) {
@@ -516,48 +545,84 @@ static void page_status(int y, int rows, int top, uint16_t color) {
     paint_ascii(PAGE_LEFT, top, status, color);
 }
 
-static void page_strip(uint16_t *pixels, int y, int rows) {
+static void page_strip(uint16_t *pixels, int y, int rows, int width, int height, bool body) {
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+    paint_begin_width(pixels, y, rows, width);
+#else
     paint_begin(pixels, y, rows);
+#endif
     uint16_t paper = board_rgb(242, 234, 213), ink = board_rgb(37, 35, 31),
              muted = board_rgb(92, 78, 60), rule = board_rgb(179, 154, 120);
     const uint16_t code_fill = board_rgb(223, 243, 233),
                    code_rail = board_rgb(154, 202, 188),
                    code_ink = board_rgb(53, 49, 78),
                    code_wrap = board_rgb(103, 78, 145);
-    fill565(pixels, LCD_W * rows, paper);
+    fill565(pixels, width * rows, paper);
+    if (!reader.book) {
+        paint_ascii(PAGE_LEFT, 18, "EPUB LIBRARY", ink);
+        paint_ascii(PAGE_LEFT, 34, "Choose a book on the Cardputer", muted);
+        return;
+    }
+    if (width != LCD_W && !body) {
+        paint_ascii(PAGE_LEFT, 18, "EPUB READER", ink);
+        paint_ascii(PAGE_LEFT, 34, "Reading on the Cardputer", muted);
+        return;
+    }
     const char *title = epub_title(reader.book);
     if (!*title) title = reader.filename;
-    paint_clip(PAGE_LEFT, LCD_W - PAGE_LEFT);
-    text(pixels, y, rows, PAGE_LEFT, 2, title, muted);
-    paint_fill(PAGE_LEFT, 16, LCD_W - 2 * PAGE_LEFT, 1, rule);
+    paint_clip(PAGE_LEFT, width - PAGE_LEFT);
+    text(pixels, y, rows, width, PAGE_LEFT, 2, title, muted);
+    paint_fill(PAGE_LEFT, 16, width - 2 * PAGE_LEFT, 1, rule);
 
-    int bottom = LCD_H - 13;
-    paint_fill(PAGE_LEFT, bottom, LCD_W - 2 * PAGE_LEFT, 1, rule);
-    page_status(y, rows, bottom + 4, muted);
-    if (reader.problem != EPUB_OK || !reader.lines_used)
-        paint_ascii(PAGE_LEFT, PAGE_TOP + 4, message(reader.problem), ink);
-    else for (unsigned line = 0; line < reader.lines_used; line++) {
-        int top = PAGE_TOP + (int)line * LINE_HEIGHT;
-        if (top >= y + rows || top + LINE_HEIGHT <= y) continue;
-        bool code = reader.code_rows & (1u << line);
-        if (code) {
-            int first = top > y ? top - y : 0;
-            int end = top + LINE_HEIGHT < y + rows ? top + LINE_HEIGHT - y : rows;
-            for (int row = first; row < end; row++) {
-                uint16_t *dst = pixels + row * LCD_W + PAGE_LEFT;
-                *dst++ = code_rail;
-                fill565(dst, LCD_W - 2 * PAGE_LEFT - 1, code_fill);
+    if (body) {
+        int bottom = height - 13;
+        paint_fill(PAGE_LEFT, bottom, width - 2 * PAGE_LEFT, 1, rule);
+        page_status(y, rows, bottom + 4, muted);
+        if (reader.problem != EPUB_OK || !reader.lines_used)
+            paint_ascii(PAGE_LEFT, PAGE_TOP + 4, message(reader.problem), ink);
+        else for (unsigned line = 0; line < reader.lines_used; line++) {
+            int top = PAGE_TOP + (int)line * LINE_HEIGHT;
+            if (top >= y + rows || top + LINE_HEIGHT <= y) continue;
+            bool code = reader.code_rows & (1u << line);
+            if (code) {
+                int first = top > y ? top - y : 0;
+                int end = top + LINE_HEIGHT < y + rows ? top + LINE_HEIGHT - y : rows;
+                for (int row = first; row < end; row++) {
+                    uint16_t *dst = pixels + row * width + PAGE_LEFT;
+                    *dst++ = code_rail;
+                    fill565(dst, width - 2 * PAGE_LEFT - 1, code_fill);
+                }
+                if (reader.wrapped_rows & (1u << line))
+                    paint_ascii(PAGE_LEFT + 1, top + 2, ">", code_wrap);
             }
-            if (reader.wrapped_rows & (1u << line))
-                paint_ascii(PAGE_LEFT + 1, top + 2, ">", code_wrap);
+            text(pixels, y, rows, width, PAGE_LEFT + (code ? CODE_LEFT : 0),
+                 top, reader.lines[line], code ? code_ink : ink);
         }
-        text(pixels, y, rows, PAGE_LEFT + (code ? CODE_LEFT : 0),
-             top, reader.lines[line], code ? code_ink : ink);
+    } else {
+        page_status(y, rows, 26, ink);
+        if (reader.problem != EPUB_OK) paint_ascii(PAGE_LEFT, 41, message(reader.problem), ink);
+        paint_ascii(PAGE_LEFT, 65, "LEFT / RIGHT    Page", muted);
+        paint_ascii(PAGE_LEFT, 79, "UP / DOWN       Chapter", muted);
+        paint_ascii(PAGE_LEFT, 93, "ENTER           Switch display", muted);
+        paint_ascii(PAGE_LEFT, 107, "ESC             Library", muted);
     }
 }
 
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+static void external_strip(uint16_t *pixels, int y, int rows) {
+    page_strip(pixels, y, rows, MSP2807_WIDTH, MSP2807_HEIGHT, reader.wide);
+}
+#endif
+
 void epub_reader_draw(void) {
-    reader.dirty = false;
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+    if (reader.external_dirty && external_ready() &&
+        !msp2807_present_bands(MSP2807_ALL_BANDS, external_strip) && reader.book && reader.wide) {
+        reader.wide = false;
+        present_chapter(reader.mark.chapter, reader.mark.offset);
+    }
+#endif
+    reader.dirty = reader.external_dirty = false;
     if (!reader.book) {
         reader.picker.cfg.hint_rows = reader.notice ? reader.notice : "UP/DOWN  ENTER OPEN  ESC BACK";
         if (reader.notice) reader.picker.cfg.empty = reader.notice;
@@ -567,7 +632,7 @@ void epub_reader_draw(void) {
     uint16_t *strip = board_strip();
     for (int y = 0; y < LCD_H; y += STRIP_H) {
         int rows = LCD_H - y < STRIP_H ? LCD_H - y : STRIP_H;
-        page_strip(strip, y, rows);
+        page_strip(strip, y, rows, LCD_W, LCD_H, !reader.wide);
         ESP_ERROR_CHECK(board_present(y, rows, strip));
     }
 }

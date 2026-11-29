@@ -11,6 +11,9 @@
 
 // Call at the top of each strip, before drawing into it.
 void paint_begin(uint16_t *strip, int strip_y, int strip_h);
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+void paint_begin_width(uint16_t *strip, int strip_y, int strip_h, int width);
+#endif
 
 // The 5x7 latin face, for labels a Japanese font need not carry. Characters
 // outside 0x20-0x7E draw as '?'.
