@@ -36,7 +36,6 @@ static const char *TAG = "kobako.net";
 #define NET_RESPONSE_MAX   (64*1024)   // total body an app may take from one
                                        // response before it is cut off
 
-#define NET_TIMEOUT_MAX_MS       30000
 #define NET_ACQUIRE_TIMEOUT_MS   20000  // the link's own budget is 15 s; this
                                         // sits above it so the refusal carries
                                         // the stage rather than a bare TIMEOUT
@@ -129,62 +128,7 @@ static const char *TAG = "kobako.net";
 // keeps exactly one.
 #define NET_PROFILE_ID "default"
 
-// ------------------------------------------------------------------ options
-//
-// Section 4's Options, read the same way kobako_av.c reads them. The token is
-// kept rather than observed once: a request outlives many frames and the pump
-// polls the token for the whole of it.
-
-typedef struct {
-    int32_t timeout_ms;      // 0 for "use the default"
-    JSValue cancel;          // JS_UNDEFINED when none was passed
-    bool    cancelled;       // already cancelled at the call
-} net_options_t;
-
-static JSValue take_options(JSContext *ctx, JSValueConst value,
-                            const char *operation, net_options_t *out) {
-    out->timeout_ms=0;
-    out->cancel=JS_UNDEFINED;
-    out->cancelled=false;
-    if(JS_IsUndefined(value) || JS_IsNull(value)) return JS_UNDEFINED;
-    if(!JS_IsObject(value))
-        return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                 "options must be an object",false,
-                                 KOBAKO_OUTCOME_NOT_APPLIED);
-
-    JSValue timeout=JS_GetPropertyStr(ctx,value,"timeoutMs");
-    if(JS_IsException(timeout)) return JS_EXCEPTION;
-    if(!JS_IsUndefined(timeout)) {
-        double ms=0;
-        bool bad=!JS_IsNumber(timeout) || JS_ToFloat64(ctx,&ms,timeout);
-        JS_FreeValue(ctx,timeout);
-        // Section 4 refuses to round an over-range request quietly.
-        if(bad || !isfinite(ms) || ms!=(double)(int64_t)ms ||
-           ms<1 || ms>NET_TIMEOUT_MAX_MS)
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "timeoutMs must be a whole number of 1 to 30000",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        out->timeout_ms=(int32_t)ms;
-    } else JS_FreeValue(ctx,timeout);
-
-    JSValue cancel=JS_GetPropertyStr(ctx,value,"cancel");
-    if(JS_IsException(cancel)) return JS_EXCEPTION;
-    if(!JS_IsUndefined(cancel) && !JS_IsNull(cancel)) {
-        if(!kobako_api_is_cancel_token(cancel)) {
-            JS_FreeValue(ctx,cancel);
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "cancel must be a token from kobako.cancel.source()",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        }
-        out->cancelled=kobako_api_cancel_requested(cancel);
-        out->cancel=cancel;      // kept, and freed when the operation settles
-        return JS_UNDEFINED;
-    }
-    JS_FreeValue(ctx,cancel);
-    return JS_UNDEFINED;
-}
-
-static int64_t deadline_from(const net_options_t *o, int32_t fallback_ms) {
+static int64_t deadline_from(const kobako_async_options_t *o, int32_t fallback_ms) {
     return esp_timer_get_time()+1000LL*(o->timeout_ms?o->timeout_ms:fallback_ms);
 }
 
@@ -686,8 +630,8 @@ static JSValue js_acquire(JSContext *ctx, JSValueConst self,
                                  "the only profile on this device is \"default\"",
                                  false,KOBAKO_OUTCOME_NOT_APPLIED);
 
-    net_options_t options;
-    JSValue bad=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue bad=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,false,&options);
     if(!JS_IsUndefined(bad)) return bad;
 
     // Section 11: a second acquire of the same profile shares the connection
@@ -797,8 +741,8 @@ static JSValue js_scan(JSContext *ctx, JSValueConst self,
                        int argc, JSValueConst *argv) {
     (void)self;
     static const char OP[]="net.wifi.scan";
-    net_options_t options;
-    JSValue bad=take_options(ctx,argc>0?argv[0]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue bad=kobako_api_take_async_options(ctx,argc>0?argv[0]:JS_UNDEFINED,OP,false,&options);
     if(!JS_IsUndefined(bad)) return bad;
     if(options.cancelled) {
         JS_FreeValue(ctx,options.cancel);
@@ -921,8 +865,8 @@ static JSValue js_response_read(JSContext *ctx, JSValueConst self,
         return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,OP,
                                  "maxBytes must be a whole number of 1 to 1024",
                                  false,KOBAKO_OUTCOME_NOT_APPLIED);
-    net_options_t options;
-    JSValue bad=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue bad=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,false,&options);
     if(!JS_IsUndefined(bad)) return bad;
 
     if(http.eof) {
@@ -1108,8 +1052,8 @@ static JSValue js_request(JSContext *ctx, JSValueConst self,
         return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,OP,
                                  "request({wifi,url,method}) needs an object",false,
                                  KOBAKO_OUTCOME_NOT_APPLIED);
-    net_options_t options;
-    JSValue bad=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue bad=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,false,&options);
     if(!JS_IsUndefined(bad)) return bad;
 
 #define REFUSE(code,message) do { \
@@ -1385,7 +1329,7 @@ static const kobako_limit_t wifi_limits[] = {
     {.name="scanMaxNetworks",  .kind=KOBAKO_LIMIT_INT,  .number=WIFI_TIME_SCAN_MAX},
     {.name="scanTimeoutMs",    .kind=KOBAKO_LIMIT_INT,  .number=NET_SCAN_TIMEOUT_MS},
     {.name="acquireTimeoutMs", .kind=KOBAKO_LIMIT_INT,  .number=NET_ACQUIRE_TIMEOUT_MS},
-    {.name="maxTimeoutMs",     .kind=KOBAKO_LIMIT_INT,  .number=NET_TIMEOUT_MAX_MS},
+    {.name="maxTimeoutMs",     .kind=KOBAKO_LIMIT_INT,  .number=KOBAKO_ASYNC_MAX_TIMEOUT_MS},
     // The two costs an app is really choosing between when it acquires. Both
     // are measured figures from this firmware, not a budget.
     {.name="linkHeapCostBytes",.kind=KOBAKO_LIMIT_INT,  .number=37*1024},
@@ -1405,7 +1349,7 @@ static const kobako_limit_t http_limits[] = {
     {.name="maxResponseBytes",     .kind=KOBAKO_LIMIT_INT, .number=NET_RESPONSE_MAX},
     {.name="requestTimeoutMs",     .kind=KOBAKO_LIMIT_INT, .number=NET_REQUEST_TIMEOUT_MS},
     {.name="readTimeoutMs",        .kind=KOBAKO_LIMIT_INT, .number=NET_READ_TIMEOUT_MS},
-    {.name="maxTimeoutMs",         .kind=KOBAKO_LIMIT_INT, .number=NET_TIMEOUT_MAX_MS},
+    {.name="maxTimeoutMs",         .kind=KOBAKO_LIMIT_INT, .number=KOBAKO_ASYNC_MAX_TIMEOUT_MS},
     {.name="methods",              .kind=KOBAKO_LIMIT_TEXT,.text="GET,POST,PUT,DELETE"},
     {.name="tls",                  .kind=KOBAKO_LIMIT_FLAG,.number=1},
     // Plain HTTP goes to a device on the local network and nowhere else; there

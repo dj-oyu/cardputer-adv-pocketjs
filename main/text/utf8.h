@@ -31,9 +31,6 @@ static inline uint32_t utf8_decode(const char *s, size_t len, size_t i, size_t *
 // refuses malformed UTF-8 and lone surrogates at a text API — and this is that
 // check. Overlong forms, truncated tails, surrogates and anything past
 // U+10FFFF are all rejected.
-//
-// kobako_storage.c and kobako_fs.c each carry a private copy of this predicate,
-// written before there was a shared home for it. New code uses this one.
 static inline bool utf8_valid(const char *s, size_t n) {
     const unsigned char *p=(const unsigned char *)s;
     for(size_t i=0;i<n;) {

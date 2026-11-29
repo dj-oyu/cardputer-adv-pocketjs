@@ -5,7 +5,6 @@
 #include "board.h"
 #include "paint.h"
 #include "jpfont.h"
-#include "utf8.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -294,7 +293,7 @@ static const char *take_text(JSContext *ctx, JSValueConst value, const char *op,
     }
     // QuickJS hands back WTF-8 for a lone surrogate, so this catches both
     // section 4 refusals at once.
-    if(!utf8_valid(text,n)) {
+    if(!kobako_api_valid_text(text,n)) {
         JS_FreeCString(ctx,text);
         *error=kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,op,
                                  "the source is not well-formed UTF-8",false,

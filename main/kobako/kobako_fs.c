@@ -537,34 +537,6 @@ typedef struct {
     uint8_t  size[FS_MAX_DEPTH];
 } fs_path_t;
 
-// Section 4 refuses malformed UTF-8 and lone surrogates at a text API, and a
-// path is one. QuickJS hands back WTF-8 for an unpaired surrogate, so checking
-// the encoded bytes catches both at once. Lifted from kobako_storage.c, which
-// found this first.
-static bool utf8_valid(const uint8_t *s, size_t n) {
-    for(size_t i=0;i<n;) {
-        uint8_t c=s[i];
-        size_t extra; uint32_t cp;
-        if(c<0x80) { i++; continue; }
-        else if((c&0xe0)==0xc0) { extra=1; cp=c&0x1fU; }
-        else if((c&0xf0)==0xe0) { extra=2; cp=c&0x0fU; }
-        else if((c&0xf8)==0xf0) { extra=3; cp=c&0x07U; }
-        else return false;
-        if(i+extra>=n) return false;
-        for(size_t k=1;k<=extra;k++) {
-            if((s[i+k]&0xc0)!=0x80) return false;
-            cp=(cp<<6)|(uint32_t)(s[i+k]&0x3fU);
-        }
-        if(extra==1&&cp<0x80) return false;
-        if(extra==2&&cp<0x800) return false;
-        if(extra==3&&cp<0x10000) return false;
-        if(cp>0x10ffff) return false;
-        if(cp>=0xd800&&cp<=0xdfff) return false;
-        i+=extra+1;
-    }
-    return true;
-}
-
 // The portable-name rule of section 2: no control characters, no backslash,
 // none of <>:"|?*, and no name ending in a space or a period. Those last two
 // are what a PC filesystem silently rewrites, so a name carrying one is refused
@@ -580,7 +552,7 @@ static bool name_ok(const char *s, size_t n) {
            c=='|'||c=='?'||c=='*') return false;
     }
     if(s[n-1]==' '||s[n-1]=='.') return false;
-    return utf8_valid((const uint8_t *)s,n);
+    return kobako_api_valid_text(s,n);
 }
 
 static const char *VOLUME_NAME[3]={"app","assets","sd"};
@@ -3042,7 +3014,7 @@ static JSValue js_read_text(JSContext *ctx, JSValueConst self,
     if(at<src.size)
         return kobako_api_reject(ctx,code?code:KOBAKO_ERR_CORRUPT_DATA,OP,
                                  "the file could not be read",false,NULL);
-    if(!utf8_valid((const uint8_t *)text,src.size)) {
+    if(!kobako_api_valid_text(text,src.size)) {
         free(text);
         return kobako_api_reject(ctx,KOBAKO_ERR_CORRUPT_DATA,OP,
                                  "the file is not well-formed UTF-8",false,NULL);
@@ -3089,7 +3061,7 @@ static JSValue js_write_text(JSContext *ctx, JSValueConst self,
     size_t len=0;
     const char *text=JS_ToCStringLen(ctx,&len,argv[1]);
     if(!text) return JS_EXCEPTION;
-    if(len>FS_TEXT_MAX||!utf8_valid((const uint8_t *)text,len)) {
+    if(len>FS_TEXT_MAX||!kobako_api_valid_text(text,len)) {
         bool big=len>FS_TEXT_MAX;
         JS_FreeCString(ctx,text);
         return kobako_api_reject(ctx,
@@ -3795,7 +3767,7 @@ static JSValue sd_read_text(JSContext *ctx, const fs_path_t *p, const char *op,
         return kobako_api_reject(ctx,KOBAKO_ERR_IO_ERROR,op,
                                  "the file could not be read",false,NULL);
     }
-    if(!utf8_valid((const uint8_t *)text,size)) {
+    if(!kobako_api_valid_text(text,size)) {
         free(text);
         return kobako_api_reject(ctx,KOBAKO_ERR_CORRUPT_DATA,op,
                                  "the file is not well-formed UTF-8",false,NULL);

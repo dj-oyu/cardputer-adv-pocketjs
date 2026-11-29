@@ -5,7 +5,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "vmprobe.h"
+#include "utf8.h"
 #include <assert.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,6 +208,51 @@ bool kobako_api_is_cancel_token(JSValueConst value) {
 bool kobako_api_cancel_requested(JSValueConst token) {
     const kobako_cancel_t *c=JS_GetOpaque(token,token_class);
     return c && c->cancelled;
+}
+
+JSValue kobako_api_take_async_options(JSContext *ctx, JSValueConst value,
+                                     const char *operation, bool null_timeout_is_absent,
+                                     kobako_async_options_t *out) {
+    out->timeout_ms=0;
+    out->cancel=JS_UNDEFINED;
+    out->cancelled=false;
+    if(JS_IsUndefined(value) || JS_IsNull(value)) return JS_UNDEFINED;
+    if(!JS_IsObject(value))
+        return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
+                                 "options must be an object",false,KOBAKO_OUTCOME_NOT_APPLIED);
+
+    JSValue timeout=JS_GetPropertyStr(ctx,value,"timeoutMs");
+    if(JS_IsException(timeout)) return JS_EXCEPTION;
+    if(!JS_IsUndefined(timeout) && !(null_timeout_is_absent && JS_IsNull(timeout))) {
+        double ms=0;
+        bool bad=!JS_IsNumber(timeout) || JS_ToFloat64(ctx,&ms,timeout);
+        JS_FreeValue(ctx,timeout);
+        if(bad || !isfinite(ms) || ms<1 || ms>KOBAKO_ASYNC_MAX_TIMEOUT_MS || ms!=(int32_t)ms)
+            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
+                                     "timeoutMs must be a whole number of 1 to 30000",
+                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
+        out->timeout_ms=(int32_t)ms;
+    } else JS_FreeValue(ctx,timeout);
+
+    JSValue cancel=JS_GetPropertyStr(ctx,value,"cancel");
+    if(JS_IsException(cancel)) return JS_EXCEPTION;
+    if(JS_IsUndefined(cancel) || JS_IsNull(cancel)) {
+        JS_FreeValue(ctx,cancel);
+        return JS_UNDEFINED;
+    }
+    if(!kobako_api_is_cancel_token(cancel)) {
+        JS_FreeValue(ctx,cancel);
+        return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
+                                 "cancel must be a token from kobako.cancel.source()",
+                                 false,KOBAKO_OUTCOME_NOT_APPLIED);
+    }
+    out->cancelled=kobako_api_cancel_requested(cancel);
+    out->cancel=cancel;
+    return JS_UNDEFINED;
+}
+
+bool kobako_api_valid_text(const char *text, size_t length) {
+    return utf8_valid(text,length);
 }
 
 static JSValue js_cancel(JSContext *ctx, JSValueConst this_val,

@@ -26,7 +26,6 @@
 // Section 14's ceiling for a general Promise, the same number kobako_av.c and
 // storage.kv enforce. The default is short on purpose: a PC that is not running
 // the adapter should be reported as absent in seconds, not after half a minute.
-#define BRIDGE_MAX_TIMEOUT_MS     30000
 #define BRIDGE_DEFAULT_TIMEOUT_MS 5000
 
 // What the pump posts for a call. KOBAKO_STATUS_OK means the PC answered.
@@ -393,60 +392,6 @@ static size_t build(uint8_t *body, uint8_t kind, uint32_t request,
     return KOBAKO_BRIDGE_HEADER+length;
 }
 
-// ------------------------------------------------------------------ options
-//
-// Section 4 puts an argument error from a Promise-returning method into the
-// rejection, so every exit here goes through kobako_api_reject().
-
-typedef struct {
-    int32_t timeout_ms;    // 0 for "not given"
-    JSValue cancel;        // JS_UNDEFINED when none
-    bool    cancelled;
-} bridge_options_t;
-
-static JSValue take_options(JSContext *ctx, JSValueConst value,
-                            const char *operation, bridge_options_t *out) {
-    out->timeout_ms=0;
-    out->cancel=JS_UNDEFINED;
-    out->cancelled=false;
-    if(JS_IsUndefined(value)||JS_IsNull(value)) return JS_UNDEFINED;
-    if(!JS_IsObject(value))
-        return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                 "options must be an object",false,
-                                 KOBAKO_OUTCOME_NOT_APPLIED);
-    JSValue timeout=JS_GetPropertyStr(ctx,value,"timeoutMs");
-    if(JS_IsException(timeout)) return JS_EXCEPTION;
-    // null is absent, not a bad value: section 4 types timeoutMs optional and
-    // kobako_io.c already reads it this way. One meaning for the whole shape.
-    if(!JS_IsUndefined(timeout) && !JS_IsNull(timeout)) {
-        double ms=0;
-        bool bad=!JS_IsNumber(timeout)||JS_ToFloat64(ctx,&ms,timeout);
-        JS_FreeValue(ctx,timeout);
-        // Section 4 refuses to round an over-range request quietly.
-        if(bad||!isfinite(ms)||ms!=(double)(int64_t)ms||ms<1||ms>BRIDGE_MAX_TIMEOUT_MS)
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "timeoutMs must be a whole number of 1 to 30000",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        out->timeout_ms=(int32_t)ms;
-    } else JS_FreeValue(ctx,timeout);
-
-    JSValue cancel=JS_GetPropertyStr(ctx,value,"cancel");
-    if(JS_IsException(cancel)) return JS_EXCEPTION;
-    if(!JS_IsUndefined(cancel)&&!JS_IsNull(cancel)) {
-        if(!kobako_api_is_cancel_token(cancel)) {
-            JS_FreeValue(ctx,cancel);
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "cancel must be a token from kobako.cancel.source()",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        }
-        out->cancelled=kobako_api_cancel_requested(cancel);
-        out->cancel=cancel;      // kept, and freed when the call settles
-        return JS_UNDEFINED;
-    }
-    JS_FreeValue(ctx,cancel);
-    return JS_UNDEFINED;
-}
-
 // ------------------------------------------------------------- the promises
 
 static JSValue bridge_object(JSContext *ctx);
@@ -548,7 +493,7 @@ static const kobako_promise_ops_t bridge_ops = {
 static JSValue start_call(JSContext *ctx, const char *operation, uint8_t kind,
                           const char *name, size_t name_len,
                           const char *tail, size_t tail_len,
-                          bridge_options_t *options, bool *started) {
+                          kobako_async_options_t *options, bool *started) {
     *started=false;
     bridge_call_t *c=call_free();
     if(!c) {
@@ -666,8 +611,8 @@ static JSValue js_request(JSContext *ctx, JSValueConst this_val,
                                  "method and payload are over maxPayloadBytes",
                                  false,KOBAKO_OUTCOME_NOT_APPLIED);
     } else {
-        bridge_options_t options;
-        JSValue bad=take_options(ctx,argc>2?argv[2]:JS_UNDEFINED,OP,&options);
+        kobako_async_options_t options;
+        JSValue bad=kobako_api_take_async_options(ctx,argc>2?argv[2]:JS_UNDEFINED,OP,true,&options);
         if(!JS_IsUndefined(bad)) result=bad;
         else {
             bool started=false;
@@ -785,8 +730,8 @@ static JSValue js_connect(JSContext *ctx, JSValueConst this_val,
                                  "a bridge session is already open",true,
                                  KOBAKO_OUTCOME_NOT_APPLIED);
     }
-    bridge_options_t options;
-    JSValue bad=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue bad=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,true,&options);
     if(!JS_IsUndefined(bad)) { JS_FreeCString(ctx,peer); return bad; }
 
     // The session number is what keeps a reply meant for a previous run from
@@ -852,7 +797,7 @@ static const kobako_limit_t bridge_limits[] = {
     {.name="maxPendingRequests", .kind=KOBAKO_LIMIT_INT,  .number=BRIDGE_CALLS},
     {.name="maxEventListeners",  .kind=KOBAKO_LIMIT_INT,  .number=BRIDGE_LISTENERS},
     {.name="defaultTimeoutMs",   .kind=KOBAKO_LIMIT_INT,  .number=BRIDGE_DEFAULT_TIMEOUT_MS},
-    {.name="maxTimeoutMs",       .kind=KOBAKO_LIMIT_INT,  .number=BRIDGE_MAX_TIMEOUT_MS},
+    {.name="maxTimeoutMs",       .kind=KOBAKO_LIMIT_INT,  .number=KOBAKO_ASYNC_MAX_TIMEOUT_MS},
     {0},
 };
 

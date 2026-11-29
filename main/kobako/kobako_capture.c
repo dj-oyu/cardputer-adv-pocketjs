@@ -15,7 +15,6 @@
 // queue, so its default is short: at 24 kHz the ring holds 64 ms, and a program
 // that has been waiting a second for a frame has a broken microphone, not a
 // slow one.
-#define CAPTURE_MAX_TIMEOUT_MS     30000
 #define CAPTURE_DEFAULT_TIMEOUT_MS 1000
 
 // How often a recording asks for a repaint it did not otherwise get. The
@@ -24,60 +23,6 @@
 // is enough for the dot never to be missing for long, and cheap enough that a
 // recording does not force 30 full repaints a second on its own.
 #define CAPTURE_INDICATOR_US 500000
-
-// ------------------------------------------------------------------- options
-//
-// The same two fields kobako_av.c's tone takes, and for the same reason: a read
-// can wait, so its cancel token has to be polled for the whole wait rather than
-// observed once at the call.
-
-typedef struct {
-    int32_t timeout_ms;    // 0 for "not given"
-    JSValue cancel;        // JS_UNDEFINED when none
-    bool    cancelled;     // the token was already cancelled at the call
-} capture_options_t;
-
-static JSValue take_options(JSContext *ctx, JSValueConst value,
-                            const char *operation, capture_options_t *out) {
-    out->timeout_ms=0;
-    out->cancel=JS_UNDEFINED;
-    out->cancelled=false;
-    if(JS_IsUndefined(value) || JS_IsNull(value)) return JS_UNDEFINED;
-    if(!JS_IsObject(value))
-        return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                 "options must be an object",false,
-                                 KOBAKO_OUTCOME_NOT_APPLIED);
-
-    JSValue timeout=JS_GetPropertyStr(ctx,value,"timeoutMs");
-    if(JS_IsException(timeout)) return JS_EXCEPTION;
-    if(!JS_IsUndefined(timeout)) {
-        double ms=0;
-        bool bad=!JS_IsNumber(timeout) || JS_ToFloat64(ctx,&ms,timeout);
-        JS_FreeValue(ctx,timeout);
-        if(bad || !isfinite(ms) || ms!=(double)(int64_t)ms ||
-           ms<1 || ms>CAPTURE_MAX_TIMEOUT_MS)
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "timeoutMs must be a whole number of 1 to 30000",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        out->timeout_ms=(int32_t)ms;
-    } else JS_FreeValue(ctx,timeout);
-
-    JSValue cancel=JS_GetPropertyStr(ctx,value,"cancel");
-    if(JS_IsException(cancel)) return JS_EXCEPTION;
-    if(!JS_IsUndefined(cancel) && !JS_IsNull(cancel)) {
-        if(!kobako_api_is_cancel_token(cancel)) {
-            JS_FreeValue(ctx,cancel);
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "cancel must be a token from kobako.cancel.source()",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        }
-        out->cancelled=kobako_api_cancel_requested(cancel);
-        out->cancel=cancel;
-        return JS_UNDEFINED;
-    }
-    JS_FreeValue(ctx,cancel);
-    return JS_UNDEFINED;
-}
 
 // ------------------------------------------------------------- the recorder
 //
@@ -274,8 +219,8 @@ static JSValue js_recorder_method(JSContext *ctx, JSValueConst this_val,
                                  "maxFrames is above maxReadFrames",false,
                                  KOBAKO_OUTCOME_NOT_APPLIED);
 
-    capture_options_t options;
-    JSValue refused=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,op,&options);
+    kobako_async_options_t options;
+    JSValue refused=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,op,false,&options);
     if(!JS_IsUndefined(refused)) return refused;
 
     // Section 4: one operation of a kind per handle, and the second answers
@@ -400,8 +345,8 @@ static JSValue js_open(JSContext *ctx, JSValueConst this_val,
         return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,OP,why,false,
                                  KOBAKO_OUTCOME_NOT_APPLIED);
 
-    capture_options_t options;
-    JSValue refused=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue refused=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,false,&options);
     if(!JS_IsUndefined(refused)) return refused;
     bool cancelled=options.cancelled;
     JS_FreeValue(ctx,options.cancel);   // open is over before it could be polled
@@ -563,7 +508,7 @@ static const kobako_limit_t capture_limits[] = {
     {.name="sampleRate",    .kind=KOBAKO_LIMIT_INT,.number=(int32_t)SOUND_SAMPLE_RATE},
     {.name="channels",      .kind=KOBAKO_LIMIT_INT,.number=1},
     {.name="maxReadFrames", .kind=KOBAKO_LIMIT_INT,.number=SOUND_CAPTURE_MAX_FRAMES},
-    {.name="maxTimeoutMs",  .kind=KOBAKO_LIMIT_INT,.number=CAPTURE_MAX_TIMEOUT_MS},
+    {.name="maxTimeoutMs",  .kind=KOBAKO_LIMIT_INT,.number=KOBAKO_ASYNC_MAX_TIMEOUT_MS},
     {.name="concurrent",    .kind=KOBAKO_LIMIT_INT,.number=1},
     // Both of these are the same fact from the two sides an app cares about:
     // it may not play while recording, and there is no second stream to mix.

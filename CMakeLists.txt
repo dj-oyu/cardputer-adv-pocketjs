@@ -7,6 +7,11 @@ cmake_minimum_required(VERSION 3.22)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
 project(cardputer_kobako)
+if(IDF_TARGET STREQUAL "esp32s3" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Prefer smaller instruction sequences when the Xtensa linker relaxes calls.
+    idf_build_get_property(_kobako_elf EXECUTABLE)
+    target_link_options(${_kobako_elf} PRIVATE "-Wl,--size-opt")
+endif()
 # lwIP's DNS and ARP tables (docs/platform/lwip-resource-review.md K3). No
 # Kconfig for either and lwipopts.h leaves both to opt.h's #ifndef defaults
 # (4 and 10), which only dns.c and etharp.c read. A station that asks for one
