@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -21,7 +22,8 @@
 enum {
     BOOK_ROWS = 15, LINE_BYTES = 112, LINE_HEIGHT = 14,
     PAGE_TOP = 19, PAGE_LEFT = 13, PAGE_COLS_WIDE = 294, PAGE_COLS_SMALL = 214,
-    CODE_LEFT = 6, CODE_TAB = 4
+    CODE_LEFT = 6, CODE_TAB = 4,
+    PICTURE_MAX_W = 160, PICTURE_MAX_H_WIDE = 120, PICTURE_MAX_H_SMALL = 100
 };
 
 typedef struct {
@@ -33,6 +35,13 @@ static struct {
     char dir[SD_FSPATH_MAX], filename[sizeof(((struct dirent *)0)->d_name)];
     char lines[BOOK_ROWS][LINE_BYTES];
     char carry[LINE_BYTES];
+    struct {
+        char path[EPUB_MEMBER_PATH_MAX];
+        uint16_t *pixels;
+        unsigned width, height;
+        epub_result_t error;
+        bool attempted;
+    } picture;
     FILE *file;
     epub_t *book;
     bookmark_t mark;
@@ -194,7 +203,13 @@ static const char *message(epub_result_t why) {
     }
 }
 
+static void clear_picture(void) {
+    free(reader.picture.pixels);
+    memset(&reader.picture, 0, sizeof(reader.picture));
+}
+
 static void release_book(void) {
+    clear_picture();
     epub_close(reader.book);
     reader.book = NULL;
     if (reader.file && sd_media_file_close_safe(reader.generation)) fclose(reader.file);
@@ -240,6 +255,7 @@ static uint32_t position(void) {
 }
 
 static void compose_page(void) {
+    clear_picture();
     reader.mark.offset = position();
     reader.lines_used = 0;
     reader.code_rows = reader.wrapped_rows = 0;
@@ -251,6 +267,13 @@ static void compose_page(void) {
         int x = len ? reader.carry_width : 0, gap_x = 0;
         if (len) memcpy(line, reader.carry, len);
         else while (!reader.literal && (reader.next == ' ' || reader.next == '\n')) consume();
+        if (reader.next == EPUB_IMAGE && !len) {
+            if (!reader.lines_used) {
+                strcpy(reader.picture.path, epub_image_path(reader.book));
+                consume();
+            }
+            break;
+        }
         const bool code = reader.literal;
         const int available = width - (code ? CODE_LEFT : 0);
         if (code) {
@@ -258,7 +281,8 @@ static void compose_page(void) {
             if (reader.code_x) reader.wrapped_rows |= 1u << row;
         } else reader.code_x = 0;
         reader.carry_len = 0;
-        while (reader.next && reader.next != '\n' && reader.literal == code) {
+        while (reader.next && reader.next != '\n' && reader.next != EPUB_IMAGE &&
+               reader.literal == code) {
             char encoded[4];
             unsigned size;
             int glyph;
@@ -306,6 +330,7 @@ static bool more_text(void) {
 }
 
 static bool reset_chapter(unsigned chapter) {
+    clear_picture();
     reader.mark.chapter = chapter;
     reader.mark.offset = 0;
     reader.offset = reader.page = reader.lines_used = 0;
@@ -349,13 +374,16 @@ static void present_chapter(unsigned chapter, uint32_t target) {
 static void present_readable(int chapter, int direction, uint32_t target) {
     unsigned count = epub_chapter_count(reader.book);
     bookmark_t before = reader.mark;
-    bool had_text = reader.problem == EPUB_OK && reader.lines_used != 0;
+    bool had_content = reader.problem == EPUB_OK &&
+                       (reader.lines_used || reader.picture.path[0]);
     do {
         present_chapter((unsigned)chapter, target);
         chapter += direction;
-    } while (reader.book && reader.problem == EPUB_OK && !reader.lines_used &&
+    } while (reader.book && reader.problem == EPUB_OK &&
+             !reader.lines_used && !reader.picture.path[0] &&
              chapter >= 0 && (unsigned)chapter < count);
-    if (had_text && reader.book && reader.problem == EPUB_OK && !reader.lines_used)
+    if (had_content && reader.book && reader.problem == EPUB_OK &&
+        !reader.lines_used && !reader.picture.path[0])
         present_chapter(before.chapter, before.offset);
     announce_page();
 }
@@ -545,6 +573,83 @@ static void page_status(int y, int rows, int top, uint16_t color) {
     paint_ascii(PAGE_LEFT, top, status, color);
 }
 
+static int picture_tile(void *context, unsigned x, unsigned y, unsigned w, unsigned h,
+                         const uint8_t *rgb) {
+    const pjpg_info *info = context;
+    const unsigned source_w = info->preview_width, source_h = info->preview_height;
+    if (!reader.picture.pixels) {
+        unsigned width = source_w, height = source_h;
+        unsigned max_h = reader.wide ? PICTURE_MAX_H_WIDE : PICTURE_MAX_H_SMALL;
+        if (width > PICTURE_MAX_W) {
+            height = height * PICTURE_MAX_W / width;
+            width = PICTURE_MAX_W;
+        }
+        if (height > max_h) {
+            width = width * max_h / height;
+            height = max_h;
+        }
+        reader.picture.width = width ? width : 1;
+        reader.picture.height = height ? height : 1;
+        reader.picture.pixels = malloc(reader.picture.width * reader.picture.height *
+                                       sizeof(*reader.picture.pixels));
+        if (!reader.picture.pixels) return 0;
+    }
+    const unsigned width = reader.picture.width, height = reader.picture.height;
+    // Use the last input pixel in each output interval. Each output coordinate
+    // is assigned once, even when the intervals cross MCU boundaries.
+    for (unsigned row = y; row < y + h; row++) {
+        unsigned ty = row * height / source_h;
+        if ((row + 1) * height / source_h == ty) continue;
+        for (unsigned col = x; col < x + w; col++) {
+            unsigned tx = col * width / source_w;
+            if ((col + 1) * width / source_w == tx) continue;
+            const uint8_t *p = rgb + 3 * ((row - y) * w + col - x);
+            reader.picture.pixels[ty * width + tx] = board_rgb(p[0], p[1], p[2]);
+        }
+    }
+    return 1;
+}
+
+static void load_picture(void) {
+    if (!reader.book || !reader.picture.path[0] || reader.picture.attempted) return;
+    reader.picture.attempted = true;
+    pjpg_info info;
+    epub_result_t result = epub_preview_jpeg(reader.book, reader.picture.path,
+                                            picture_tile, &info, &info);
+    if (result != EPUB_OK) {
+        free(reader.picture.pixels);
+        reader.picture.pixels = NULL;
+        reader.picture.error = result;
+    }
+    reader.problem = epub_result(reader.book);
+    if (result == EPUB_IO || reader.problem == EPUB_IO) {
+        release_book();
+        sd_failure();
+    } else if (result == EPUB_OK) {
+        ESP_LOGI(TAG, "JPEG_PREVIEW %ux%u from %ux%u", reader.picture.width,
+                 reader.picture.height, info.width, info.height);
+    }
+}
+
+static void draw_picture(uint16_t *pixels, int y, int rows, int width, int bottom,
+                          uint16_t ink) {
+    if (!reader.picture.pixels) {
+        const char *notice = reader.picture.error == EPUB_MEMORY ?
+                             "Not enough free memory" : "JPEG preview unavailable";
+        paint_ascii(PAGE_LEFT, PAGE_TOP + 4, notice, ink);
+        return;
+    }
+    int picture_w = (int)reader.picture.width, picture_h = (int)reader.picture.height;
+    int x = (width - picture_w) / 2;
+    int top = PAGE_TOP + (bottom - PAGE_TOP - picture_h) / 2;
+    for (int row = 0; row < rows; row++) {
+        int source_y = y + row - top;
+        if (source_y >= 0 && source_y < picture_h)
+            memcpy(pixels + row * width + x, reader.picture.pixels + source_y * picture_w,
+                   picture_w * sizeof(*pixels));
+    }
+}
+
 static void page_strip(uint16_t *pixels, int y, int rows, int width, int height, bool body) {
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
     paint_begin_width(pixels, y, rows, width);
@@ -578,7 +683,11 @@ static void page_strip(uint16_t *pixels, int y, int rows, int width, int height,
         int bottom = height - 13;
         paint_fill(PAGE_LEFT, bottom, width - 2 * PAGE_LEFT, 1, rule);
         page_status(y, rows, bottom + 4, muted);
-        if (reader.problem != EPUB_OK || !reader.lines_used)
+        if (reader.problem != EPUB_OK)
+            paint_ascii(PAGE_LEFT, PAGE_TOP + 4, message(reader.problem), ink);
+        else if (reader.picture.path[0])
+            draw_picture(pixels, y, rows, width, bottom, ink);
+        else if (!reader.lines_used)
             paint_ascii(PAGE_LEFT, PAGE_TOP + 4, message(reader.problem), ink);
         else for (unsigned line = 0; line < reader.lines_used; line++) {
             int top = PAGE_TOP + (int)line * LINE_HEIGHT;
@@ -615,11 +724,13 @@ static void external_strip(uint16_t *pixels, int y, int rows) {
 #endif
 
 void epub_reader_draw(void) {
+    load_picture();
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
     if (reader.external_dirty && external_ready() &&
         !msp2807_present_bands(MSP2807_ALL_BANDS, external_strip) && reader.book && reader.wide) {
         reader.wide = false;
         present_chapter(reader.mark.chapter, reader.mark.offset);
+        load_picture();
     }
 #endif
     reader.dirty = reader.external_dirty = false;
