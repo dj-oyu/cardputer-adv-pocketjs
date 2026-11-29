@@ -187,6 +187,22 @@ JSValue kobako_api_throw(JSContext *ctx, const char *code, const char *operation
 bool kobako_api_is_cancel_token(JSValueConst value);
 bool kobako_api_cancel_requested(JSValueConst token);
 
+#define KOBAKO_ASYNC_MAX_TIMEOUT_MS 30000
+typedef struct {
+    int32_t timeout_ms;    // 0 when omitted
+    JSValue cancel;        // the caller owns the token on success
+    bool cancelled;
+} kobako_async_options_t;
+
+// Returns JS_UNDEFINED on success, or the rejection/exception to return to JS.
+// null_timeout_is_absent preserves the Bridge's treatment of a null timeout.
+JSValue kobako_api_take_async_options(JSContext *ctx, JSValueConst value,
+                                     const char *operation, bool null_timeout_is_absent,
+                                     kobako_async_options_t *out);
+
+// Strict validation for text crossing the JS API boundary.
+bool kobako_api_valid_text(const char *text, size_t length);
+
 // Section 4 puts argument errors from a Promise-returning method into the
 // rejection rather than a throw, so a surface whose work is synchronous still
 // has to hand back a Promise. kobako_api_settled() builds one that is already

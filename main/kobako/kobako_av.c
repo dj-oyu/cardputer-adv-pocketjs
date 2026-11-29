@@ -31,66 +31,7 @@
 // number, and one ceiling for the whole host is easier to teach than one per
 // API. A tone can wait behind another tone for up to its full length, so the
 // default is the tone's own duration plus a second of queue.
-#define AV_MAX_TIMEOUT_MS 30000
 #define AV_QUEUE_SLACK_MS 1000
-
-// ------------------------------------------------------------------- options
-//
-// Section 4 puts argument errors from a Promise-returning method into the
-// rejection rather than a throw, so the exits below go through
-// kobako_api_reject().
-
-typedef struct {
-    int32_t timeout_ms;    // 0 for "not given"
-    JSValue cancel;        // JS_UNDEFINED when none; the caller frees it
-    bool    cancelled;     // the token was already cancelled at the call
-} av_options_t;
-
-// Unlike storage's copy this one keeps the token: a tone lasts up to five
-// seconds, so section 4's cancel has to be polled for the whole of it rather
-// than observed once at the call.
-static JSValue take_options(JSContext *ctx, JSValueConst value,
-                            const char *operation, av_options_t *out) {
-    out->timeout_ms=0;
-    out->cancel=JS_UNDEFINED;
-    out->cancelled=false;
-    if(JS_IsUndefined(value) || JS_IsNull(value)) return JS_UNDEFINED;
-    if(!JS_IsObject(value))
-        return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                 "options must be an object",false,
-                                 KOBAKO_OUTCOME_NOT_APPLIED);
-
-    JSValue timeout=JS_GetPropertyStr(ctx,value,"timeoutMs");
-    if(JS_IsException(timeout)) return JS_EXCEPTION;
-    if(!JS_IsUndefined(timeout)) {
-        double ms=0;
-        bool bad=!JS_IsNumber(timeout) || JS_ToFloat64(ctx,&ms,timeout);
-        JS_FreeValue(ctx,timeout);
-        // Section 4 refuses to round an over-range request quietly.
-        if(bad || !isfinite(ms) || ms!=(double)(int64_t)ms ||
-           ms<1 || ms>AV_MAX_TIMEOUT_MS)
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "timeoutMs must be a whole number of 1 to 30000",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        out->timeout_ms=(int32_t)ms;
-    } else JS_FreeValue(ctx,timeout);
-
-    JSValue cancel=JS_GetPropertyStr(ctx,value,"cancel");
-    if(JS_IsException(cancel)) return JS_EXCEPTION;
-    if(!JS_IsUndefined(cancel) && !JS_IsNull(cancel)) {
-        if(!kobako_api_is_cancel_token(cancel)) {
-            JS_FreeValue(ctx,cancel);
-            return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
-                                     "cancel must be a token from kobako.cancel.source()",
-                                     false,KOBAKO_OUTCOME_NOT_APPLIED);
-        }
-        out->cancelled=kobako_api_cancel_requested(cancel);
-        out->cancel=cancel;      // kept, and freed when the tone settles
-        return JS_UNDEFINED;
-    }
-    JS_FreeValue(ctx,cancel);
-    return JS_UNDEFINED;
-}
 
 // --------------------------------------------------------------- audio.cue
 
@@ -223,8 +164,8 @@ static JSValue js_tone(JSContext *ctx, JSValueConst this_val,
         return kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,OP,
                                  "gain must be 0 to 1",false,KOBAKO_OUTCOME_NOT_APPLIED);
 
-    av_options_t options;
-    JSValue bad=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue bad=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,false,&options);
     if(!JS_IsUndefined(bad)) return bad;
 
     // S5 (sec.8-2): an app's own sound wins over the background music.
@@ -1475,7 +1416,7 @@ static const kobako_promise_ops_t open_net_ops = {
     .settle=open_net_finish, .stop=open_net_stop,
 };
 
-static JSValue open_net(JSContext *ctx, const char *OP, av_options_t *options) {
+static JSValue open_net(JSContext *ctx, const char *OP, kobako_async_options_t *options) {
     // The packet ring is taken HERE rather than at play(), because for a network
     // source the receiver starts filling it now -- the header is in it. That is
     // the one place a network player costs more at rest than a file one: 6,144
@@ -1571,8 +1512,8 @@ static JSValue js_player_open(JSContext *ctx, JSValueConst this_val,
             "source must be a path such as app:/tune.wav",false,
             KOBAKO_OUTCOME_NOT_APPLIED);
 
-    av_options_t options;
-    JSValue bad=take_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,&options);
+    kobako_async_options_t options;
+    JSValue bad=kobako_api_take_async_options(ctx,argc>1?argv[1]:JS_UNDEFINED,OP,false,&options);
     if(!JS_IsUndefined(bad)) { JS_FreeCString(ctx,source); return bad; }
     // A network open really does wait, so it is the one that keeps the token and
     // polls it. A file open still settles inside this call and cannot observe a
@@ -1833,7 +1774,7 @@ static const kobako_limit_t tone_limits[] = {
     {.name="minFrequencyHz",.kind=KOBAKO_LIMIT_INT,.number=SOUND_TONE_MIN_HZ},
     {.name="maxFrequencyHz",.kind=KOBAKO_LIMIT_INT,.number=SOUND_TONE_MAX_HZ},
     {.name="maxDurationMs", .kind=KOBAKO_LIMIT_INT,.number=SOUND_TONE_MAX_MS},
-    {.name="maxTimeoutMs",  .kind=KOBAKO_LIMIT_INT,.number=AV_MAX_TIMEOUT_MS},
+    {.name="maxTimeoutMs",  .kind=KOBAKO_LIMIT_INT,.number=KOBAKO_ASYNC_MAX_TIMEOUT_MS},
     {.name="concurrent",    .kind=KOBAKO_LIMIT_INT,.number=1},
     {0},
 };

@@ -5,8 +5,8 @@
 #include <string.h>
 
 // Record: magic, length, CRC32 of the text, then the text. Flash erases in
-// 4 KB blocks and writes need 4-byte alignment, so the whole record is built
-// in RAM and written as one aligned block.
+// 4 KB blocks and writes need 4-byte alignment. The body goes out in an
+// aligned run and the last few bytes ride in a padded word.
 // "SRC2". Version 1 had no seq and a 12-byte header, so its records sit four
 // bytes out of place under this layout; the CRC would catch that, but only
 // after newest() had already taken four bytes of source text for a sequence
@@ -130,6 +130,24 @@ bool srcstore_clear(unsigned slot) {
     return true;
 }
 
+static esp_err_t write_record(const esp_partition_t *p, size_t base,
+                              const void *header, size_t header_size,
+                              const char *text, size_t len) {
+    size_t body=len & ~(size_t)3, tail=len-body;
+
+    // Publish the header last so a present magic always describes a complete body.
+    esp_err_t err=esp_partition_erase_range(p,base,BLOCK);
+    if(err==ESP_OK && body)
+        err=esp_partition_write(p,base+header_size,text,body);
+    if(err==ESP_OK && tail) {
+        uint8_t word[4]={0xff,0xff,0xff,0xff};
+        memcpy(word,text+body,tail);
+        err=esp_partition_write(p,base+header_size+body,word,sizeof(word));
+    }
+    if(err==ESP_OK) err=esp_partition_write(p,base,header,header_size);
+    return err;
+}
+
 bool srcstore_save(unsigned slot, const char *text, size_t len) {
     if(len>SRC_MAX) return false;
     const esp_partition_t *p=storage();
@@ -140,25 +158,10 @@ bool srcstore_save(unsigned slot, const char *text, size_t len) {
     size_t base=face_at(p,slot,face);
     if(base==SIZE_MAX) return false;
 
-    // Flash writes want 4-byte offsets and lengths, so the body goes out in one
-    // aligned run and the last few bytes ride in a padded word. Staging the
-    // whole 12 KB block in RAM instead would cost more than the record is worth.
     src_hdr_t hdr={.magic=SRC_MAGIC,.len=(uint32_t)len,
                    .crc=esp_crc32_le(0,(const uint8_t*)text,len),
                    .seq=seq+1};
-    size_t body=len & ~(size_t)3, tail=len-body;
-
-    // The body lands before the header, so a record whose magic is present is
-    // one whose bytes are too.
-    esp_err_t err=esp_partition_erase_range(p,base,BLOCK);
-    if(err==ESP_OK && body)
-        err=esp_partition_write(p,base+sizeof(hdr),text,body);
-    if(err==ESP_OK && tail) {
-        uint8_t word[4]={0xff,0xff,0xff,0xff};
-        memcpy(word,text+body,tail);
-        err=esp_partition_write(p,base+sizeof(hdr)+body,word,sizeof(word));
-    }
-    if(err==ESP_OK) err=esp_partition_write(p,base,&hdr,sizeof(hdr));
+    esp_err_t err=write_record(p,base,&hdr,sizeof(hdr),text,len);
     if(err!=ESP_OK) { ESP_LOGW("src","save failed: %s",esp_err_to_name(err)); return false; }
     ESP_LOGI("src","slot %u: saved %u bytes to face %u seq %u",
              slot,(unsigned)len,face,(unsigned)hdr.seq);
@@ -247,22 +250,11 @@ bool srcstore_draft_save(unsigned slot, const char *text, size_t len) {
     size_t base=draft_face_at(p,face);
     if(base==SIZE_MAX) return false;
 
-    // Written exactly like a slot's record: body first in aligned runs, header
-    // last, so a present magic means the bytes under it are present too.
     draft_hdr_t hdr={.base={.magic=DRAFT_MAGIC,.len=(uint32_t)len,
                             .crc=esp_crc32_le(0,(const uint8_t*)text,len),
                             .seq=seq+1},
                      .slot=slot};
-    size_t body=len & ~(size_t)3, tail=len-body;
-    esp_err_t err=esp_partition_erase_range(p,base,BLOCK);
-    if(err==ESP_OK && body)
-        err=esp_partition_write(p,base+sizeof(hdr),text,body);
-    if(err==ESP_OK && tail) {
-        uint8_t word[4]={0xff,0xff,0xff,0xff};
-        memcpy(word,text+body,tail);
-        err=esp_partition_write(p,base+sizeof(hdr)+body,word,sizeof(word));
-    }
-    if(err==ESP_OK) err=esp_partition_write(p,base,&hdr,sizeof(hdr));
+    esp_err_t err=write_record(p,base,&hdr,sizeof(hdr),text,len);
     if(err!=ESP_OK) {
         ESP_LOGW("src","draft save failed: %s",esp_err_to_name(err));
         return false;

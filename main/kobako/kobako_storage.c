@@ -130,34 +130,6 @@ static void record_name(const char *key, size_t length,
     snprintf(out, NVS_KEY_NAME_MAX_SIZE, "k%014llx", (unsigned long long)hash);
 }
 
-// Section 4 rejects malformed UTF-8 and lone surrogates at a text API, and a
-// key is one. QuickJS hands back WTF-8 for an unpaired surrogate, so the check
-// on the encoded bytes catches both at once.
-static bool utf8_valid(const uint8_t *s, size_t n) {
-    for(size_t i=0;i<n;) {
-        uint8_t c=s[i];
-        size_t  extra;
-        uint32_t cp;
-        if(c<0x80) { i++; continue; }
-        else if((c&0xe0)==0xc0) { extra=1; cp=c&0x1fU; }
-        else if((c&0xf0)==0xe0) { extra=2; cp=c&0x0fU; }
-        else if((c&0xf8)==0xf0) { extra=3; cp=c&0x07U; }
-        else return false;
-        if(i+extra>=n) return false;
-        for(size_t k=1;k<=extra;k++) {
-            if((s[i+k]&0xc0)!=0x80) return false;
-            cp=(cp<<6)|(uint32_t)(s[i+k]&0x3fU);
-        }
-        if(extra==1 && cp<0x80) return false;
-        if(extra==2 && cp<0x800) return false;
-        if(extra==3 && cp<0x10000) return false;
-        if(cp>0x10ffff) return false;
-        if(cp>=0xd800 && cp<=0xdfff) return false;   // lone surrogate
-        i+=extra+1;
-    }
-    return true;
-}
-
 // ---------------------------------------------------------------- the store
 
 static bool store_open(void) {
@@ -258,7 +230,7 @@ static JSValue take_key(JSContext *ctx, JSValueConst value, const char *operatio
         error=kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
                                 "key must be 1 to 64 UTF-8 bytes",false,
                                 KOBAKO_OUTCOME_NOT_APPLIED);
-    else if(!utf8_valid((const uint8_t *)key,length))
+    else if(!kobako_api_valid_text(key,length))
         error=kobako_api_reject(ctx,KOBAKO_ERR_INVALID_ARGUMENT,operation,
                                 "key is not well-formed UTF-8",false,
                                 KOBAKO_OUTCOME_NOT_APPLIED);
