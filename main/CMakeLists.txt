@@ -204,7 +204,26 @@ endif()
 if(NOT CONFIG_AYATSURI_POSE_DMA_PROBE)
     set(COMPANION_APP_SOURCE "../apps/companion/companion.js")
 endif()
-idf_component_register(SRCS "hal/usb_console.c" "hal/rtc_task.c" "hal/fpu_latency.c" "hal/int_latency.c" "hal/icache_ab.c" "hal/frame_bd.c" "hal/disp.c"
+option(MSP2807_HOME_DISPLAY "Enable launcher output on an MSP2807 connected to EXT" OFF)
+option(MSP2807_HOME_ANIMATION "Render a dedicated animation on the external LCD" ON)
+option(MSP2807_LAB "Enable the USB-triggered rectangle comparison on real hardware" OFF)
+option(MSP2807_HOME_RATE_LAB "Measure the live MSP2807 home update rate over USB" OFF)
+set(MSP2807_SOURCES "")
+if(MSP2807_HOME_DISPLAY)
+    list(APPEND MSP2807_SOURCES "hal/msp2807.c")
+    add_compile_definitions(MSP2807_HOME_DISPLAY=1)
+    if(MSP2807_HOME_ANIMATION AND NOT MSP2807_LAB)
+        add_compile_definitions(MSP2807_HOME_ANIMATION=1)
+    endif()
+    if(MSP2807_LAB)
+        set_property(SOURCE "hal/msp2807.c" "main.c" APPEND PROPERTY COMPILE_DEFINITIONS MSP2807_LAB=1)
+    endif()
+    if(MSP2807_HOME_RATE_LAB)
+        set_property(SOURCE "hal/msp2807.c" "main.c" APPEND PROPERTY COMPILE_DEFINITIONS MSP2807_HOME_RATE_LAB=1)
+    endif()
+endif()
+idf_component_register(SRCS ${MSP2807_SOURCES} "hal/usb_console.c" "hal/rtc_task.c" "hal/fpu_latency.c" "hal/int_latency.c" "hal/icache_ab.c" "hal/frame_bd.c" "hal/disp.c"
+        "text/epub.c" "ui/epub_reader.c"
         "scene/fxmath.c" "kobako/mp3_decode.c" "kobako/fir_pie.c" "kobako/mp3_feed.c" "kobako/mp3_sd_session.c" "kobako/kobako_memory.c" "main.c" "hal/keyboard_probe.c" "hal/board.c" "hal/lcd_spi.c" "ui/shell.c" "scene/solar_sail.c" "scene/solar_time.c" "scene/scene_mem.c" "scene/stars.c" "app_session.c" "vm/vm_wake.c" "hal/motion.c" "hal/sound.c"
     "hal/keymap.c" "hal/keystate.c" "text/jpfont.c" "text/skk_session.c" "ui/editor.c" "ui/codeedit.c" "ui/vimcmd.c" "text/srcstore.c" "ui/jsconsole.c" "text/jslex.c" "text/textfield.c" "kobako/kobako_api.c" "kobako/kobako_bridge.c" "kobako/app_control.c" "kobako/kobako_storage.c" "kobako/kobako_fs.c" "kobako/kobako_imu.c" "kobako/kobako_av.c" "kobako/opus_feed.c" "kobako/opus_net.c" "kobako/kobako_capture.c" "kobako/kobako_io.c" "kobako/kobako_text.c" "kobako/kobako_app.c" "kobako/kobako_app_load.c" "kobako/kobako_workspace.c" "kobako/kobako_overlay.c" "ui/overlay.c" "ui/overlay_core.c" "kobako/app_registry.c" "kobako/sd_path.c" "kobako/sd_lease.c" "kobako/sd_media.c" "kobako/sd_picker.c" "kobako/file_picker.c" "ui/pickmodal.c" "ui/pickmodal_draw.c" "kobako/kobako_net.c" "kobako/kobako_tls_txfix.c" "kobako/kobako_ble.c" "kobako/wifi_time.c" "kobako/net_service.c" "kobako/net_autosync.c" "kobako/wifi_ui.c" "ui/lessons.c" "ui/tutorial.c" "ui/paint.c"
     "pet/pet_pixels.c" "pet/pet_hub.c" "pet/pet_hub_core.c" "../third_party/bmi270/bmi2.c" "../third_party/bmi270/bmi270.c"

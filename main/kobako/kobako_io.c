@@ -1,4 +1,5 @@
 #include "kobako_io.h"
+#include "board.h"
 #include "kobako_api.h"
 #include "driver/i2c_master.h"
 #include "driver/spi_master.h"
@@ -243,7 +244,6 @@ static void handle_teardown(io_handle_t *h) {
             break;
         case H_SPI:
             if(h->spi_dev) spi_bus_remove_device(h->spi_dev);
-            spi_bus_free(SPI3_HOST);
             free(h->spi_tx); free(h->spi_rx);
             break;
         case H_UART:
@@ -666,14 +666,8 @@ static JSValue spi_open(JSContext *ctx, JSValueConst this_val,
                                  "no room for the transfer buffers",true,
                                  KOBAKO_OUTCOME_NOT_APPLIED);
     }
-    // SPI3, not the SPI2 board.c drives the panel with. These are the microSD
-    // pins; no SD driver exists in this build, so the host is free, and the bus
-    // is created here and freed on close rather than held for the whole run.
-    spi_bus_config_t bus = {
-        .mosi_io_num=14, .miso_io_num=39, .sclk_io_num=40,
-        .quadwp_io_num=-1, .quadhd_io_num=-1, .max_transfer_sz=SPI_MAX_BYTES,
-    };
-    esp_err_t e=spi_bus_initialize(SPI3_HOST,&bus,SPI_DMA_CH_AUTO);
+    // The board owns SPI3. The LCD boot chart and microSD may already use it.
+    esp_err_t e=board_spi3_acquire();
     if(e!=ESP_OK) {
         free(h->spi_tx); free(h->spi_rx); h->spi_tx=NULL; h->spi_rx=NULL;
         return kobako_api_reject(ctx,KOBAKO_ERR_BUSY,OP,esp_err_to_name(e),true,
@@ -685,7 +679,6 @@ static JSValue spi_open(JSContext *ctx, JSValueConst this_val,
     };
     e=spi_bus_add_device(SPI3_HOST,&dev,&h->spi_dev);
     if(e!=ESP_OK) {
-        spi_bus_free(SPI3_HOST);
         free(h->spi_tx); free(h->spi_rx); h->spi_tx=NULL; h->spi_rx=NULL;
         h->spi_dev=NULL;
         return kobako_api_reject(ctx,KOBAKO_ERR_BUSY,OP,esp_err_to_name(e),true,

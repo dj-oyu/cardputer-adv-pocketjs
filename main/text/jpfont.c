@@ -148,13 +148,20 @@ unsigned jpfont_width(jpfont_id_t id, const char *s, size_t len) {
     return w;
 }
 
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+int jpfont_draw_clip_width(jpfont_id_t id, uint16_t *pixels, int strip_y, int rows,
+                          int x, int y, const char *s, size_t len, uint16_t colour,
+                          int x0, int x1, int width) {
+#else
 int jpfont_draw_clip(jpfont_id_t id, uint16_t *pixels, int strip_y, int rows,
                      int x, int y, const char *s, size_t len, uint16_t colour,
                      int x0, int x1) {
+    const int width=LCD_W;
+#endif
     face_t *f=face(id);
     if(!f) return x;
     if(x0<0) x0=0;
-    if(x1>LCD_W) x1=LCD_W;
+    if(x1>width) x1=width;
     for(size_t i=0;i<len;) {
         size_t adv;
         uint32_t gid=gid_of(f,utf8_decode(s,len,i,&adv));
@@ -168,7 +175,7 @@ int jpfont_draw_clip(jpfont_id_t id, uint16_t *pixels, int strip_y, int rows,
         for(unsigned gy=0;gy<f->hdr.cell_h;gy++) {
             int py=y+(int)gy-strip_y;
             if(py<0||py>=rows) continue;
-            uint16_t *row=pixels+(size_t)py*LCD_W;
+            uint16_t *row=pixels+(size_t)py*width;
             for(unsigned gx=0;gx<f->hdr.cell_w;gx++) {
                 int px=x+(int)gx;
                 if(px<x0||px>=x1) continue;
@@ -180,6 +187,14 @@ int jpfont_draw_clip(jpfont_id_t id, uint16_t *pixels, int strip_y, int rows,
     }
     return x;
 }
+
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+int jpfont_draw_clip(jpfont_id_t id, uint16_t *pixels, int strip_y, int rows,
+                     int x, int y, const char *s, size_t len, uint16_t colour,
+                     int x0, int x1) {
+    return jpfont_draw_clip_width(id,pixels,strip_y,rows,x,y,s,len,colour,x0,x1,LCD_W);
+}
+#endif
 
 int jpfont_draw(jpfont_id_t id, uint16_t *pixels, int strip_y, int rows,
                 int x, int y, const char *s, size_t len, uint16_t colour) {

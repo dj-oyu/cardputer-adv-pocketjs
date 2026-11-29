@@ -1,0 +1,51 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum {
+    MSP2807_LEVEL_WAVE,
+    MSP2807_OCEAN_STARS,
+    MSP2807_SOLAR_SAIL,
+    MSP2807_FLOWER,
+} msp2807_scene;
+
+#ifdef MSP2807_HOME_DISPLAY
+void msp2807_home_init(void);
+#ifdef MSP2807_HOME_ANIMATION
+void msp2807_home_resume(msp2807_scene scene, int tilt_x);
+enum { MSP2807_WIDTH = 320, MSP2807_HEIGHT = 240, MSP2807_BAND_H = 16,
+       MSP2807_BANDS = MSP2807_HEIGHT / MSP2807_BAND_H };
+#define MSP2807_ALL_BANDS ((1u << MSP2807_BANDS) - 1u)
+typedef void (*msp2807_draw_strip)(uint16_t *pixels, int y, int rows);
+bool msp2807_surface_ready(void);
+bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw);
+#else
+bool msp2807_home_begin(int64_t now_us);
+void msp2807_home_copy(int y, int rows, const uint16_t *pixels);
+void msp2807_home_submit(void);
+#endif
+void msp2807_home_pause(void);
+#ifdef MSP2807_HOME_RATE_LAB
+void msp2807_home_rate_start(void);
+#ifdef MSP2807_HOME_ANIMATION
+void msp2807_home_scene_check(void);
+#endif
+#endif
+#ifdef MSP2807_LAB
+void msp2807_probe_run(void);
+void msp2807_probe_clock(void);
+void msp2807_probe_picture(void);
+void msp2807_probe_split(void);
+void msp2807_probe_signal(bool alternate);
+void msp2807_probe_live(bool partial);
+#endif
+#else
+static inline void msp2807_home_init(void) {}
+static inline bool msp2807_home_begin(int64_t now_us) { (void)now_us; return false; }
+static inline void msp2807_home_copy(int y, int rows, const uint16_t *pixels)
+{
+    (void)y; (void)rows; (void)pixels;
+}
+static inline void msp2807_home_submit(void) {}
+static inline void msp2807_home_pause(void) {}
+#endif

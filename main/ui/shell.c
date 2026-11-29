@@ -25,6 +25,7 @@ static int d2_overlay_sends_before_failure=-1;
 #endif
 #include "glass_rain.h"
 #include "board.h"
+#include "msp2807.h"
 #include "paint.h"
 #include "motion.h"
 #include "sound.h"
@@ -145,6 +146,7 @@ static void flower_probe_release(void) {
 }
 #endif
 void shell_release_background_frames(void) {
+    msp2807_home_pause();
 #ifdef KASANE_FLOWER_FRAME_PROBE
     flower_probe_release();
 #else
@@ -168,15 +170,15 @@ static uint32_t flower_scene_draw(uint16_t *strip,int y,int height);
 static void solar_labels(uint16_t *strip,int y,int height);
 
 static const scene_ops_t SCENES[]={
-    {"LEVEL WAVE",    wave_prepare,  wave_draw,  wave_overlay,  0},
-    {"OCEAN + STARS", ocean_prepare, ocean_draw, ocean_overlay, 0},
-    {"SOLAR SAIL",    solar_prepare, solar_scene_draw, solar_labels,   0},
+    {"LEVEL WAVE",    wave_prepare,  wave_draw,  wave_overlay,  0, MSP2807_LEVEL_WAVE},
+    {"OCEAN + STARS", ocean_prepare, ocean_draw, ocean_overlay, 0, MSP2807_OCEAN_STARS},
+    {"SOLAR SAIL",    solar_prepare, solar_scene_draw, solar_labels,   0, MSP2807_SOLAR_SAIL},
     // One row for the plants. It used to be four -- FLOWER RAY, LILY OF VALLEY,
     // SUNFLOWER, SNOWDROP -- which asked somebody to choose between three
     // flowers they had not seen. The row now rotates the botanicals on
     // its own, each change hidden behind a dissolve; the interval and the fade
     // are named constants in flower.c.
-    {"FLOWER", flower_scene_prepare, flower_scene_draw, NULL, 0},
+    {"FLOWER", flower_scene_prepare, flower_scene_draw, NULL, 0, MSP2807_FLOWER},
 };
 #define BACKGROUND_N (sizeof(SCENES)/sizeof(SCENES[0]))
 // mode is an index into SCENES and NVS can hand back anything, so every read
@@ -240,14 +242,15 @@ static unsigned category,setting,app;
 static const char *apps[]={"HELLO WORLD","SKK PRACTICE","PLAYGROUND","TUTORIAL",
                           "IMU CALIBRATION","KOBAKO PET","PET COMPANION","STRESS TEST",
                           "MEGADEMO","GRID LAB","VIDEO LAB",
-                          "LCD CATCH","DERBY WATCH","BIG WAVE"};
+                          "LCD CATCH","DERBY WATCH","BIG WAVE","EPUB READER"};
 static const char *app_details[]={"JAVASCRIPT / KOBAKO","JAPANESE INPUT DRILL",
                                   "WRITE AND RUN JAVASCRIPT","LEARN TO WRITE IT",
                                   "FIND THE SENSOR AXES","CHOOSE AND CARE FOR YOUR PET",
                                   "AI USAGE / ALARM / TIMER","HEAP CHURN + DRAWING LOAD",
                                   "PROCEDURAL 3D / GLITCH","TYPED GRID / AUTO PIE",
                                   "RGB565 STREAM / UI",
-                                  "LCD SEGMENT ARCADE","WATCH THE RACE","3D SURF / EASD"};
+                                  "LCD SEGMENT ARCADE","WATCH THE RACE","3D SURF / EASD",
+                                  "READ BOOKS FROM MICROSD"};
 // AUDIO STREAM / OPUS STREAM / OPUS + WI-FI / MP3 PLAYBACK used to be appended
 // here (apps/streamplay, apps/opusplay, apps/opusfit, apps/mp3play) -- dev/test
 // apps for the MP3 and Opus decoders, removed once those decoders were verified
@@ -260,7 +263,7 @@ static const char *app_details[]={"JAVASCRIPT / KOBAKO","JAPANESE INPUT DRILL",
 static const char *const app_ids[]={"local.hello",NULL,NULL,NULL,"local.imucal",
                                     "local.pet","local.companion","local.stress",
                                     "local.megademo","local.gridlab","local.videolab",
-                                    "local.lcdcatch","local.derby","local.bigwave"};
+                                    "local.lcdcatch","local.derby","local.bigwave",NULL};
 _Static_assert(sizeof app_ids/sizeof app_ids[0]==APP_N,"app_ids follows apps[]");
 static float app_pos;
 unsigned shell_app(void) { return app; }
@@ -983,6 +986,13 @@ void shell_draw(const char *error, unsigned phase) {
     // would leave hud_labels holding rows nothing draws, which is a different
     // and worse thing than a menu that does not exist this frame.
     bool xmb=!overlay_running();
+    const bool external_home = xmb && !error && !overlay_starting();
+    if (!external_home) msp2807_home_pause();
+#ifdef MSP2807_HOME_ANIMATION
+    if (external_home) msp2807_home_resume(sc->external_scene, tilt_x);
+#else
+    const bool capture_home = external_home && msp2807_home_begin(started);
+#endif
     if(!error&&xmb)menu_layout();
     HUD_FENCE;hud_menu_cy+=esp_cpu_get_cycle_count()-f1;HUD_FENCE;
     hud_us+=(unsigned)(esp_timer_get_time()-hud_once);
@@ -1044,6 +1054,9 @@ void shell_draw(const char *error, unsigned phase) {
         strip_h=LCD_H-strip_y<piece ? LCD_H-strip_y:piece;
         int64_t band=esp_timer_get_time();
         kernel_cycles+=sc->draw(strip,strip_y,strip_h);
+#ifndef MSP2807_HOME_ANIMATION
+        if (capture_home) msp2807_home_copy(strip_y, strip_h, strip);
+#endif
         loop_us+=(unsigned)(esp_timer_get_time()-band);
         band=esp_timer_get_time();
         HUD_FENCE;uint32_t h0=esp_cpu_get_cycle_count();HUD_FENCE;
@@ -1072,6 +1085,9 @@ void shell_draw(const char *error, unsigned phase) {
         ESP_ERROR_CHECK(board_present(strip_y,strip_h,strip));
         present_us+=(unsigned)(esp_timer_get_time()-sent);
     }
+#ifndef MSP2807_HOME_ANIMATION
+    if (capture_home) msp2807_home_submit();
+#endif
 #ifndef KASANE_FLOWER_FRAME_PROBE
     if(mode==3) {
         if(flower_scene_presented) {

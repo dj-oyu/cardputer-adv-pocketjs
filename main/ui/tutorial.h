@@ -5,8 +5,8 @@
 #include "keymap.h"
 
 // The tutorial: a chapter screen that explains, and the Playground that the
-// chapter hands its example to. They alternate rather than share the display —
-// the Playground already uses all 135 px.
+// chapter hands its example to. With an external LCD, the chapter stays there
+// while the built-in screen alternates between navigation, editing and results.
 typedef enum {
     TUTORIAL_READING = 0,   // the chapter screen owns the display
     TUTORIAL_WRITING,       // the Playground does
@@ -40,3 +40,7 @@ bool tutorial_key(const keystroke_t *k);
 
 bool tutorial_dirty(void);
 void tutorial_draw(void);
+void tutorial_repaint_all(void);
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+void tutorial_present_reference(void);
+#endif
