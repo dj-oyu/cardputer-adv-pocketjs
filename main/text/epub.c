@@ -12,7 +12,7 @@
 #endif
 
 enum {
-    PATH_CAP = 320, ID_CAP = 128, TAG_CAP = 768, TITLE_CAP = 128,
+    PATH_CAP = EPUB_MEMBER_PATH_MAX, ID_CAP = 128, TAG_CAP = 768, TITLE_CAP = 128,
     INPUT_SIZE = 1024, WINDOW_SIZE = 32768,
     ZIP_STORED = 0, ZIP_DEFLATE = 8,
     MAX_XML_BYTES = 16 * 1024 * 1024
@@ -34,6 +34,7 @@ struct epub {
     uint32_t central, central_size;
     uint16_t members;
     char package[PATH_CAP], title[TITLE_CAP];
+    char chapter[PATH_CAP], image[PATH_CAP];
     unsigned chapters;
     epub_result_t error;
 
@@ -264,6 +265,21 @@ static int byte(epub_t *book) {
     if (book->out_pos == book->out_end && !zip_refill(book)) fail(book, EPUB_BAD);
     if (book->error != EPUB_OK || book->out_pos == book->out_end) return -1;
     return book->window[book->out_pos++];
+}
+
+static size_t zip_read(void *context, uint8_t *data, size_t count) {
+    epub_t *book = context;
+    size_t used = 0;
+    while (used < count) {
+        if (book->out_pos == book->out_end && !zip_refill(book)) fail(book, EPUB_BAD);
+        size_t available = book->out_end - book->out_pos;
+        if (book->error != EPUB_OK || !available) break;
+        size_t take = count - used < available ? count - used : available;
+        if (data) memcpy(data + used, book->window + book->out_pos, take);
+        book->out_pos += take;
+        used += take;
+    }
+    return used;
 }
 
 static bool white(int c) {
@@ -531,6 +547,30 @@ static bool start_path(epub_t *book, const char *path) {
     return zip_find(book, path, &member) && zip_start(book, member);
 }
 
+epub_result_t epub_preview_jpeg(epub_t *book, const char *path, pjpg_tile_fn tile,
+                                void *output, pjpg_info *info) {
+    if (book->error != EPUB_OK) return book->error;
+    const member_t chapter = book->member;
+    const size_t consumed = book->produced - (book->out_end - book->out_pos);
+    const int pushed = book->pushed;
+    epub_result_t result;
+    if (start_path(book, path)) {
+        pjpg_status status = pjpg_dc_preview(zip_read, book, tile, output, info);
+        result = status == PJPG_OK ? EPUB_OK :
+                 status == PJPG_UNSUPPORTED ? EPUB_UNSUPPORTED :
+                 status == PJPG_ABORTED ? EPUB_MEMORY : EPUB_BAD;
+        if (book->error != EPUB_OK) result = book->error;
+    } else result = book->error;
+
+    // Regenerate only the consumed ZIP output, leaving the XHTML parser and
+    // its one pushed byte intact. A second decompression dictionary is avoided.
+    book->error = EPUB_OK;
+    if (!zip_start(book, chapter) || zip_read(book, NULL, consumed) != consumed)
+        fail(book, EPUB_BAD);
+    book->pushed = pushed;
+    return book->error == EPUB_OK ? result : book->error;
+}
+
 static bool package_location(epub_t *book) {
     if (!start_path(book, "META-INF/container.xml")) return false;
     tag_t tag;
@@ -613,6 +653,7 @@ void epub_close(epub_t *book) {
 }
 
 const char *epub_title(const epub_t *book) { return book->title; }
+const char *epub_image_path(const epub_t *book) { return book->image; }
 unsigned epub_chapter_count(const epub_t *book) { return book->chapters; }
 epub_result_t epub_result(const epub_t *book) { return book->error; }
 
@@ -643,9 +684,9 @@ epub_result_t epub_seek_chapter(epub_t *book, unsigned chapter) {
             fail(book, EPUB_UNSUPPORTED);
             return book->error;
         }
-        char href[PATH_CAP], path[PATH_CAP];
+        char href[PATH_CAP];
         if (!attribute(&tag, "href", href, sizeof(href)) ||
-            !resolve(book->package, href, path) || !start_path(book, path)) goto bad;
+            !resolve(book->package, href, book->chapter) || !start_path(book, book->chapter)) goto bad;
         book->body = book->emitted = book->space = book->newline = false;
         book->pre = book->pre_first = book->pending_literal = false;
         book->at_line_start = true;
@@ -670,9 +711,25 @@ static bool paragraph(const char *name) {
 
 static uint32_t emit(epub_t *book, uint32_t cp, bool literal, bool *style) {
     book->emitted = true;
-    book->at_line_start = cp == '\n';
+    book->at_line_start = cp == '\n' || cp == EPUB_IMAGE;
     if (style) *style = literal;
     return cp;
+}
+
+static bool image_tag(epub_t *book, const tag_t *tag) {
+    if (tag->closing || book->pre || strcmp(tag->name, "img")) return false;
+    char href[PATH_CAP];
+    if (!attribute(tag, "src", href, sizeof(href)) ||
+        !resolve(book->chapter, href, book->image)) return false;
+    const char *ext = strrchr(book->image, '.');
+    if (!ext) return false;
+    const char *suffix = ".jpg";
+    if (strlen(ext) == 5) suffix = ".jpeg";
+    while (*ext && *suffix && tolower((unsigned char)*ext) == *suffix) {
+        ext++;
+        suffix++;
+    }
+    return !*ext && !*suffix;
 }
 
 uint32_t epub_next(epub_t *book, bool *literal) {
@@ -697,6 +754,15 @@ uint32_t epub_next(epub_t *book, bool *literal) {
                 continue;
             }
             if (book->hidden) continue;
+            if (image_tag(book, &tag)) {
+                book->space = book->newline = false;
+                if (book->emitted && !book->at_line_start) {
+                    book->pending = EPUB_IMAGE;
+                    book->pending_literal = false;
+                    return emit(book, '\n', false, literal);
+                }
+                return emit(book, EPUB_IMAGE, false, literal);
+            }
             if (!strcmp(tag.name, "pre")) {
                 if (book->emitted && !book->at_line_start) book->newline = true;
                 book->pre = book->pre_first = !tag.closing && !tag.empty;
