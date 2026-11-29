@@ -28,5 +28,8 @@ const char *epub_image_path(const epub_t *book);
 // Check epub_result() for any failure restoring the chapter on return.
 epub_result_t epub_preview_jpeg(epub_t *book, const char *path, pjpg_tile_fn tile,
                                 void *output, pjpg_info *info);
+// Copy a bounded JPEG member to a seekable staging file for the native crop.
+epub_result_t epub_stage_jpeg(epub_t *book, const char *path, int staging_fd,
+                              uint32_t limit, uint32_t *length);
 epub_result_t epub_result(const epub_t *book);
 unsigned epub_encode(uint32_t cp, char out[4]);

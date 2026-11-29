@@ -19,6 +19,9 @@ enum { MSP2807_WIDTH = 320, MSP2807_HEIGHT = 240, MSP2807_BAND_H = 16,
 typedef void (*msp2807_draw_strip)(uint16_t *pixels, int y, int rows);
 bool msp2807_surface_ready(void);
 bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw);
+// Replace the wrapped edge in GRAM, then scroll across the full panel width.
+bool msp2807_scroll_x(unsigned shift, unsigned x, unsigned y, unsigned width,
+                      unsigned height, const uint16_t *pixels);
 #else
 bool msp2807_home_begin(int64_t now_us);
 void msp2807_home_copy(int y, int rows, const uint16_t *pixels);

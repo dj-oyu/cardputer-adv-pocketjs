@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef ESP_PLATFORM
 #include "miniz.h"
@@ -547,12 +548,30 @@ static bool start_path(epub_t *book, const char *path) {
     return zip_find(book, path, &member) && zip_start(book, member);
 }
 
+typedef struct {
+    member_t member;
+    size_t consumed;
+    int pushed;
+} zip_position_t;
+
+static zip_position_t zip_position(const epub_t *book) {
+    return (zip_position_t){book->member, book->produced - (book->out_end - book->out_pos),
+                            book->pushed};
+}
+
+static epub_result_t zip_restore(epub_t *book, zip_position_t chapter, epub_result_t result) {
+    // Regenerate consumed ZIP output with the same dictionary, preserving XHTML parser state.
+    book->error = EPUB_OK;
+    if (!zip_start(book, chapter.member) || zip_read(book, NULL, chapter.consumed) != chapter.consumed)
+        fail(book, EPUB_BAD);
+    book->pushed = chapter.pushed;
+    return book->error == EPUB_OK ? result : book->error;
+}
+
 epub_result_t epub_preview_jpeg(epub_t *book, const char *path, pjpg_tile_fn tile,
                                 void *output, pjpg_info *info) {
     if (book->error != EPUB_OK) return book->error;
-    const member_t chapter = book->member;
-    const size_t consumed = book->produced - (book->out_end - book->out_pos);
-    const int pushed = book->pushed;
+    const zip_position_t chapter = zip_position(book);
     epub_result_t result;
     if (start_path(book, path)) {
         pjpg_status status = pjpg_dc_preview(zip_read, book, tile, output, info);
@@ -562,13 +581,41 @@ epub_result_t epub_preview_jpeg(epub_t *book, const char *path, pjpg_tile_fn til
         if (book->error != EPUB_OK) result = book->error;
     } else result = book->error;
 
-    // Regenerate only the consumed ZIP output, leaving the XHTML parser and
-    // its one pushed byte intact. A second decompression dictionary is avoided.
-    book->error = EPUB_OK;
-    if (!zip_start(book, chapter) || zip_read(book, NULL, consumed) != consumed)
-        fail(book, EPUB_BAD);
-    book->pushed = pushed;
-    return book->error == EPUB_OK ? result : book->error;
+    return zip_restore(book, chapter, result);
+}
+
+epub_result_t epub_stage_jpeg(epub_t *book, const char *path, int staging_fd,
+                              uint32_t limit, uint32_t *length) {
+    *length = 0;
+    if (book->error != EPUB_OK) return book->error;
+    const zip_position_t chapter = zip_position(book);
+    epub_result_t result = EPUB_OK;
+    if (!start_path(book, path)) result = book->error;
+    else if (book->member.size > limit) result = EPUB_UNSUPPORTED;
+    else {
+        // Batch compressed-member output before switching the SD bus to writes.
+        enum { STAGE_BATCH = 16 * 1024 };
+        uint8_t *bytes = malloc(STAGE_BATCH);
+        uint32_t left = book->member.size;
+        if (!bytes) result = EPUB_MEMORY;
+        while (left && result == EPUB_OK) {
+            size_t n = left < STAGE_BATCH ? left : STAGE_BATCH;
+            if (zip_read(book, bytes, n) != n)
+                result = book->error == EPUB_OK ? EPUB_BAD : book->error;
+            else if (write(staging_fd, bytes, n) != (ssize_t)n)
+                result = EPUB_IO;
+            left -= n;
+        }
+        // Check the end of the stream even when the final data filled a buffer.
+        if (result == EPUB_OK) {
+            if (zip_read(book, bytes, 1) || !book->done)
+                result = EPUB_BAD;
+            else if (book->error != EPUB_OK) result = book->error;
+            else *length = book->member.size;
+        }
+        free(bytes);
+    }
+    return zip_restore(book, chapter, result);
 }
 
 static bool package_location(epub_t *book) {
