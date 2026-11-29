@@ -19,6 +19,7 @@
 #include "rtc_task.h"
 #include "net_service.h"
 #include "tutorial.h"
+#include "epub_reader.h"
 #include "jpfont.h"
 #include "skk_session.h"
 #include "app_session.h"
@@ -419,6 +420,7 @@ typedef enum {
     SCREEN_CODE,
     SCREEN_TUTORIAL,
     SCREEN_WIFI,
+    SCREEN_EPUB,
     SCREEN_COUNT
 } screen_id_t;
 
@@ -666,6 +668,7 @@ static bool home_key(const keystroke_t *k) {
                            (size_t)(derby_watch_end-derby_watch_start-1)); break;
         case 13: begin_run("local.bigwave",NULL,0,big_wave_start,
                            (size_t)(big_wave_end-big_wave_start-1)); break;
+        case 14: enter(SCREEN_EPUB); break;
         default: begin_run("local.hello",NULL,0,NULL,0);          // the built-in app
     }
     return true;
@@ -797,6 +800,12 @@ static const screen_ops_t SCREENS[SCREEN_COUNT]={
         .tag="wifi_ui", .ready="WIFI_READY", .open=wifi_ui_open,
         .key=wifi_ui_key, .dirty=wifi_ui_dirty, .draw=wifi_ui_draw,
         .frame_ms=33, .takes_text=true,
+    },
+    [SCREEN_EPUB]={
+        .tag="epub", .ready="EPUB_READY", .open=epub_reader_open,
+        .close=epub_reader_close, .key=epub_reader_key,
+        .dirty=epub_reader_dirty, .draw=epub_reader_draw,
+        .frame_ms=33,
     },
 };
 

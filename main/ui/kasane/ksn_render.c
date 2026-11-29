@@ -2,6 +2,7 @@
 #include "ksn_render.h"
 #include "ksn_image_transform.h"
 #include "ksn_p0_probe.h"
+#include "../rgb565_fill.h"
 #include <string.h>
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
@@ -74,40 +75,6 @@ void ksn_render_decode_cycle_report(void){
  * BEGIN opens a block and declares its own ksn_t0, so nesting cannot collide. */
 #define KSN_PROF_BEGIN() bool ksn_on=g_ksn_prof!=0;uint32_t ksn_t0=ksn_on?ksn_cycles():0u
 #define KSN_PROF_END(field) do{if(ksn_on){g_ksn_render_prof.field##_cy+=ksn_cycles()-ksn_t0;g_ksn_render_prof.field##_n++;}}while(0)
-
-#if (defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(KSN_PROC_HOST_TEST)) || defined(KSN_PIE_FILL_MODEL)
-/* The caller seeds the first aligned destination pixel. Broadcasting from
- * the output avoids a stack vector or a persistent colour table. Owner task
- * only: PIE is coprocessor 3. blocks is positive and dst is 16-byte aligned. */
-static void __attribute__((noinline)) fill_blocks(uint16_t *dst,unsigned blocks){
-#ifdef KSN_PIE_FILL_MODEL
-    uint16_t color=*dst;
-    for(unsigned i=0;i<blocks*8;i++)dst[i]=color;
-#else
-    __asm__ volatile(
-        "ee.vldbc.16 q0, %[dst]\n"
-        "loopgtz %[blocks], 1f\n"
-        "  ee.vst.128.ip q0, %[dst], 16\n"
-        "1:\n"
-        : [dst] "+&a"(dst)
-        : [blocks] "a"(blocks)
-        : "memory");
-#endif
-}
-#endif
-
-static void fill565(uint16_t *dst,unsigned count,uint16_t color){
-#if (defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(KSN_PROC_HOST_TEST)) || defined(KSN_PIE_FILL_MODEL)
-    /* PIE rounds the address down; peel up to seven pixels before using it. */
-    while(count&&((uintptr_t)dst&15u)){*dst++=color;count--;}
-    unsigned blocks=count/8;
-    if(blocks){
-        *dst=color;fill_blocks(dst,blocks);
-        dst+=blocks*8;count%=8;
-    }
-#endif
-    while(count--)*dst++=color;
-}
 
 /* Boundary 2a: a frame command is decoded once per frame, not once per band.
  * ksn_core_read costs 139 instructions plus memset(176)/memcpy and the band
