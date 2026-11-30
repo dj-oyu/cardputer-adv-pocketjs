@@ -415,7 +415,7 @@ static bool usb_stroke(char c, keystroke_t *k) {
     // read. Without them a host script could reach every other key on the home
     // screen and not these -- the two that are the shell's everywhere, and the
     // one an overlay uses for its own help.
-    if(c=='-'||c=='='||c=='?') { k->text[0]=c;k->len=1;return true; }
+    if(c=='-'||c=='='||c=='?'||c=='z') { k->text[0]=c;k->len=1;return true; }
     if(c=='\r'||c=='\n'||c=='e')k->nav=KEY_ENTER;
     else if(c=='q'||c==27)k->nav=KEY_BACK;
     else if(c=='b')k->nav=KEY_RIGHT;

@@ -40,6 +40,9 @@ static int sample_step, sample_width;
 static int64_t next_frame_us;
 #endif
 static bool needs_full_frame = true;
+#ifdef MSP2807_HOME_ANIMATION
+static bool scrolling;
+#endif
 static unsigned session_frames;
 #ifdef MSP2807_LAB
 static bool probe_live_partial;
@@ -198,9 +201,10 @@ static void make_line(int y)
 
 /* Match the device-tested orientation chart: one window, one RAMWR, CS low
  * until the last scanline, with polling transfers for both commands and pixels. */
-static esp_err_t begin_pixel_write(spi_device_handle_t panel, int top, int bottom)
+static esp_err_t begin_pixel_window(spi_device_handle_t panel, int left, int right,
+                                    int top, int bottom)
 {
-    const uint8_t columns[] = {0, 0, (WIDTH - 1) >> 8, (WIDTH - 1) & 255};
+    const uint8_t columns[] = {left >> 8, left & 255, (right - 1) >> 8, (right - 1) & 255};
     const uint8_t lines[] = {0, top, 0, bottom - 1};
     esp_err_t err = command(panel, 0x2a, columns, sizeof(columns));
     if (err == ESP_OK) err = command(panel, 0x2b, lines, sizeof(lines));
@@ -212,6 +216,11 @@ static esp_err_t begin_pixel_write(spi_device_handle_t panel, int top, int botto
     err = send(panel, &write_pixels, 1);
     gpio_set_level(EXT_DC, 1);
     return err;
+}
+
+static esp_err_t begin_pixel_write(spi_device_handle_t panel, int top, int bottom)
+{
+    return begin_pixel_window(panel, 0, WIDTH, top, bottom);
 }
 
 static esp_err_t paint_frame(spi_device_handle_t panel)
@@ -234,6 +243,13 @@ static esp_err_t paint_frame(spi_device_handle_t panel)
 
 static esp_err_t prepare_panel(spi_device_handle_t panel)
 {
+#ifdef MSP2807_HOME_ANIMATION
+    if (scrolling) {
+        esp_err_t err = command(panel, 0x13, NULL, 0);
+        if (err != ESP_OK) return err;
+        scrolling = false;
+    }
+#endif
     if (!needs_full_frame) return ESP_OK;
     const uint8_t orientation = 0xe8;
     const uint8_t rgb565 = 0x55;
@@ -273,37 +289,44 @@ bool msp2807_surface_ready(void)
     return writer != NULL;
 }
 
+static esp_err_t paint_surface_rows(spi_device_handle_t panel, int y, int bottom,
+                                    msp2807_draw_strip draw)
+{
+    WORD_ALIGNED_ATTR uint16_t pixels[WIDTH * SURFACE_STRIP_ROWS];
+    esp_err_t err = begin_pixel_write(panel, y, bottom);
+    for (; y < bottom && err == ESP_OK; y += SURFACE_STRIP_ROWS) {
+        const int count = bottom - y < SURFACE_STRIP_ROWS ? bottom - y : SURFACE_STRIP_ROWS;
+        draw(pixels, y, count);
+        for (unsigned i = 0; i < WIDTH * count; i++) pixels[i] = __builtin_bswap16(pixels[i]);
+        err = send(panel, pixels, WIDTH * count * sizeof(*pixels));
+    }
+    gpio_set_level(EXT_CS, 1);
+    return err;
+}
+
 static esp_err_t paint_surface_bands(spi_device_handle_t panel, uint32_t bands,
                                      msp2807_draw_strip draw)
 {
-    WORD_ALIGNED_ATTR uint16_t pixels[WIDTH * SURFACE_STRIP_ROWS];
     esp_err_t err = ESP_OK;
     while (bands && err == ESP_OK) {
         const unsigned first = __builtin_ctz(bands);
         unsigned end = first;
         do { bands &= ~(1u << end++); } while (bands & (1u << end));
-        const int bottom = end * MSP2807_BAND_H;
-        int y = first * MSP2807_BAND_H;
-        err = begin_pixel_write(panel, y, bottom);
-        for (; y < bottom && err == ESP_OK; y += SURFACE_STRIP_ROWS) {
-            draw(pixels, y, SURFACE_STRIP_ROWS);
-            for (unsigned i = 0; i < WIDTH * SURFACE_STRIP_ROWS; ++i) {
-                pixels[i] = __builtin_bswap16(pixels[i]);
-            }
-            err = send(panel, pixels, sizeof(pixels));
-        }
-        gpio_set_level(EXT_CS, 1);
+        err = paint_surface_rows(panel, first * MSP2807_BAND_H, end * MSP2807_BAND_H, draw);
     }
     return err;
 }
 
 /* The calling UI task supplies each strip before its polling write. The
  * controller keeps the image after the caller stops presenting. */
-bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
+static bool present_surface(uint32_t bands, int y, int bottom, msp2807_draw_strip draw)
 {
     if (!writer || atomic_load(&animation_active)) return false;
-    bands &= MSP2807_ALL_BANDS;
     xSemaphoreTake(available, portMAX_DELAY);
+    if (!bands && needs_full_frame) {
+        xSemaphoreGive(available);
+        return false;
+    }
     spi_device_handle_t panel = NULL;
     esp_err_t err = needs_full_frame ? configure_pins() : ESP_OK;
     if (err == ESP_OK) err = add_panel(&panel, HOME_WRITE_HZ);
@@ -311,7 +334,9 @@ bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
     if (err == ESP_OK) {
         if (needs_full_frame) bands = MSP2807_ALL_BANDS;
         err = prepare_panel(panel);
-        if (err == ESP_OK) err = paint_surface_bands(panel, bands, draw);
+        if (err == ESP_OK)
+            err = bands ? paint_surface_bands(panel, bands, draw) :
+                          paint_surface_rows(panel, y, bottom, draw);
         spi_device_release_bus(panel);
     }
     if (panel) {
@@ -322,6 +347,74 @@ bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
     needs_full_frame = err != ESP_OK;
     xSemaphoreGive(available);
     if (err != ESP_OK) ESP_LOGW(TAG, "External surface SPI error: %s", esp_err_to_name(err));
+    return err == ESP_OK;
+}
+
+bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
+{
+    bands &= MSP2807_ALL_BANDS;
+    return !bands || present_surface(bands, 0, 0, draw);
+}
+
+bool msp2807_present_rows(int y, int rows, msp2807_draw_strip draw)
+{
+    return y >= 0 && y < HEIGHT && rows > 0 && rows <= HEIGHT - y &&
+           present_surface(0, y, y + rows, draw);
+}
+
+bool msp2807_scroll_x(unsigned shift, unsigned x, unsigned y, unsigned width,
+                      unsigned height, const uint16_t *pixels)
+{
+    if (!writer || atomic_load(&animation_active) || shift >= WIDTH ||
+        x >= WIDTH || !width || width > WIDTH ||
+        y >= HEIGHT || !height || height > HEIGHT - y) return false;
+    xSemaphoreTake(available, portMAX_DELAY);
+    if (needs_full_frame) {
+        xSemaphoreGive(available);
+        return false;
+    }
+    spi_device_handle_t panel = NULL;
+    esp_err_t err = add_panel(&panel, HOME_WRITE_HZ);
+    if (err == ESP_OK) err = spi_device_acquire_bus(panel, portMAX_DELAY);
+    if (err == ESP_OK) {
+        if (!scrolling) {
+            const uint8_t definition[] = {0, 0, WIDTH >> 8, WIDTH & 255, 0, 0};
+            err = command(panel, 0x33, definition, sizeof(definition));
+            if (err == ESP_OK) scrolling = true;
+        }
+        for (unsigned src = 0; src < width && err == ESP_OK; x = 0) {
+            unsigned columns = width - src;
+            if (columns > WIDTH - x) columns = WIDTH - x;
+            err = begin_pixel_window(panel, x, x + columns, y, y + height);
+            WORD_ALIGNED_ATTR uint16_t rows[WIDTH * SURFACE_STRIP_ROWS];
+            for (unsigned row = 0; row < height && err == ESP_OK;) {
+                unsigned count = height - row;
+                if (count > SURFACE_STRIP_ROWS) count = SURFACE_STRIP_ROWS;
+                for (unsigned dy = 0; dy < count; dy++)
+                    for (unsigned col = 0; col < columns; col++)
+                        rows[dy * columns + col] = __builtin_bswap16(
+                            pixels[(row + dy) * width + src + col]);
+                err = send(panel, rows, columns * count * sizeof(*rows));
+                row += count;
+            }
+            gpio_set_level(EXT_CS, 1);
+            src += columns;
+        }
+        if (err == ESP_OK) {
+            // MADCTL=0xe8 maps logical x in reverse onto physical gate rows.
+            unsigned row = shift ? WIDTH - shift : 0;
+            const uint8_t start[] = {row >> 8, row & 255};
+            err = command(panel, 0x37, start, sizeof(start));
+        }
+        spi_device_release_bus(panel);
+    }
+    if (panel) {
+        const esp_err_t removed = spi_bus_remove_device(panel);
+        if (err == ESP_OK) err = removed;
+    }
+    needs_full_frame = err != ESP_OK;
+    xSemaphoreGive(available);
+    if (err != ESP_OK) ESP_LOGW(TAG, "External scroll SPI error: %s", esp_err_to_name(err));
     return err == ESP_OK;
 }
 #endif
