@@ -12,6 +12,8 @@
 #include "freertos/task.h"
 #include "hal/board.h"
 #include "hal/msp2807.h"
+#include "hal/sound.h"
+#include "pet/pet_hub.h"
 #include "ui/paint.h"
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
@@ -27,8 +29,6 @@
 #include "kobako/wifi_time.h"
 #include "ayatsuri_exact_damage.h"
 #include "strip_copy_s3.h"
-#include "pet/pet_hub.h"
-#include "hal/sound.h"
 #ifdef AYATSURI_CHARACTERS
 #include "hone/track_character.h"
 #endif
@@ -199,6 +199,13 @@ typedef struct {
 #endif
 #ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
     unsigned drained_rects, drained_pixels, cache_overflows;
+#endif
+#ifdef MSP2807_HOME_DISPLAY
+    char guide_key[88];
+    bool guide_overlay;
+#ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
+    uint32_t guide_epoch;
+#endif
 #endif
 #ifdef AYATSURI_RASTER_TEST
     int raster_marker;
@@ -556,6 +563,88 @@ static void hud_compose(const char *label, char hud[4][13], char key[48])
 #define PREFLIGHT_POSES CHECK_POSES
 #endif
 
+#ifdef MSP2807_HOME_DISPLAY
+static bool guide_overlay_visible(void)
+{
+    return pet_hub_alert_shown() || sound_capture_active();
+}
+
+static bool present_controls(const char *const status[4])
+{
+#ifdef AYATSURI_CHARACTERS
+    const bool backdrops = ay_character_store_ready() && ay_background_count() > 0;
+#endif
+    char key[sizeof probe.guide_key];
+    snprintf(key, sizeof key, "%s|%s|%s|%s", status[0], status[1], status[2], status[3]);
+    const bool overlay = guide_overlay_visible();
+    bool unchanged = !strcmp(key, probe.guide_key);
+#ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
+    unchanged = unchanged && probe.guide_epoch == board_panel_write_epoch();
+#endif
+    if (unchanged && !overlay && !probe.guide_overlay && !board_capture_active()) return true;
+
+    static const struct {
+        int x, y;
+        const char *key, *action;
+    } controls[] = {
+        {12, 66, "L/R", "POSE"},
+#ifdef COMPANION_MOTION
+        {128, 66, "U/D", "FACE"},
+#endif
+#ifdef AYATSURI_CHARACTERS
+        {12, 79, "C", "CHARACTER"},
+        {128, 79, "M", "MOTION"},
+        {12, 92, "E", "EMOTE"},
+#elif defined(AYATSURI_RASTER_TEST)
+        {12, 79, "T", "SCAN"},
+#endif
+        {12, 105, "SPACE", "PLAY"},
+        {128, 105, "ENTER", "BENCHMARK"},
+        {12, 122, "BACK", "HOME"},
+    };
+    esp_err_t result = ESP_OK;
+    const int step = board_strip_rows();
+    for (int y = 0; y < HEIGHT && result == ESP_OK; y += step) {
+        const int rows = HEIGHT - y < step ? HEIGHT - y : step;
+        uint16_t *strip = board_strip_next();
+        paint_begin(strip, y, rows);
+        paint_fill(0, 0, WIDTH, HEIGHT, 0x0841);
+        paint_fill(0, 0, WIDTH, 21, 0x11a7);
+        paint_ascii(12, 7, "PET COMPANION", 0xffff);
+        paint_ascii(12, 28, status[0], 0x8e7f);
+        paint_ascii(128, 28, status[1], 0xffff);
+        paint_ascii(12, 43, status[2], 0xbdf7);
+        paint_ascii(128, 43, status[3], 0xbdf7);
+        paint_fill(12, 56, WIDTH - 24, 1, 0x31aa);
+        paint_fill(12, 116, WIDTH - 24, 1, 0x31aa);
+        for (unsigned i = 0; i < sizeof controls / sizeof controls[0]; ++i) {
+            paint_ascii(controls[i].x, controls[i].y, controls[i].key, 0x8e7f);
+            paint_ascii(controls[i].x + 36, controls[i].y, controls[i].action, 0xffff);
+        }
+#ifdef AYATSURI_CHARACTERS
+        if (backdrops) {
+            paint_ascii(128, 92, "B", 0x8e7f);
+            paint_ascii(164, 92, "BACKDROP", 0xffff);
+        }
+#endif
+        result = board_present_submit(0, y, WIDTH, rows, strip);
+    }
+    const esp_err_t drained = board_present_finish();
+    board_present_frame_end();
+    if (result != ESP_OK || drained != ESP_OK) {
+        probe.guide_key[0] = '\0';
+        ESP_LOGE(tag, "Control display failed: submit=%d drain=%d", (int)result, (int)drained);
+        return false;
+    }
+    strcpy(probe.guide_key, key);
+    probe.guide_overlay = overlay;
+#ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
+    probe.guide_epoch = board_panel_write_epoch();
+#endif
+    return true;
+}
+#endif
+
 static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
 {
     pose_frame frame = {0};
@@ -566,9 +655,8 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
         timing->geometry_us += frame.geometry_us;
     }
 
-#ifdef MSP2807_HOME_DISPLAY
-    const bool mirror = msp2807_mirror_begin(probe.generation);
-#endif
+    const bool split = msp2807_mirror_ready();
+    const bool external_open = split && msp2807_mirror_begin(probe.generation);
     bool ok = true;
 #ifdef AYATSURI_CHARACTERS
     char hud[4][13], damage_key[48];
@@ -580,25 +668,22 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
 #ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
     if (hone_present(&snapshot, &presentation) != HONE_OK) {
         finish_pose(true, false);
-#ifdef MSP2807_HOME_DISPLAY
-        if (mirror) msp2807_mirror_end(false);
-#endif
+        if (external_open) msp2807_mirror_end(false);
         return false;
     }
     unsigned frame_rects=0,frame_pixels=0;
     bool submitted=false;
     ay_exact_begin(&exact_pixels);
-    bool overlay=pet_hub_alert_shown() || sound_capture_active();
-    bool force_full=board_capture_active() || pose<0;
-#ifdef MSP2807_HOME_DISPLAY
-    force_full=force_full || msp2807_mirror_full();
-#endif
+    bool overlay=!split && (pet_hub_alert_shown() || sound_capture_active());
+    bool force_full=pose<0 || (split ? msp2807_mirror_full() : board_capture_active());
 #ifdef COMPANION_MOTION
     /* Transmit the full inspection frame used by the RGB565 comparison. */
     force_full=force_full || (probe.phase==PREFLIGHT && pose>=0 && pose<3);
 #endif
-    ay_damage_frame damage=ay_damage_begin(&displayed,board_panel_write_epoch(),DAMAGE_LABEL,overlay,
-                                          force_full);
+    /* The internal guide owns its own damage. Its writes cannot invalidate the external scene. */
+    const char *scene_label = split ? "" : DAMAGE_LABEL;
+    ay_damage_frame damage=ay_damage_begin(&displayed,split ? 0 : board_panel_write_epoch(),
+                                          scene_label,overlay,force_full);
 #ifdef AYATSURI_RASTER_TEST
     bool scan = probe.raster_scan && probe.phase == DEMO && pose >= (int)FIRST_MOTION_POSE;
 #ifdef CONFIG_AYATSURI_COMPANION_NET_PROBE
@@ -640,7 +725,7 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
             row_damage[rows-1]=(ay_damage_span){0,16};
             changed=row_damage[rows-1];
         }
-        unsigned cols=changed.right-changed.left;
+        const unsigned cols=changed.right-changed.left;
 #else
         unsigned x=0,cols=WIDTH;
         if (pose < 0) {
@@ -679,6 +764,23 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
             }
         }
 #endif
+        if (split) {
+#ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
+            const unsigned x = changed.left;
+#endif
+            const int64_t rendered = esp_timer_get_time();
+            if (timing) timing->raster_us += rendered - started;
+            if (external_open) {
+                msp2807_mirror_rect((int)x, (int)y, (int)cols, (int)rows, storage.band + x, WIDTH);
+#ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
+                submitted = true;
+                ++frame_rects;
+                frame_pixels += rows * cols;
+#endif
+            }
+            if (timing) timing->submit_us += esp_timer_get_time() - rendered;
+            continue;
+        }
         paint_begin(storage.band, (int)y, (int)rows);
 #if defined(AYATSURI_CHARACTERS)
         /* Left-hand panel: the right side belongs to the emote marks. */
@@ -753,20 +855,18 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
     }
 
     const int64_t started = esp_timer_get_time();
-    const esp_err_t drained = board_present_finish();
+    const esp_err_t drained = split ? ESP_OK : board_present_finish();
     if (drained != ESP_OK) ESP_LOGE(tag, "FAIL phase=lcd_drain pose=%d error=%d", pose, (int)drained);
+    if (!split) board_present_frame_end();
+    const bool shown = split ? external_open && msp2807_mirror_end(ok) : ok && drained == ESP_OK;
     if (timing) timing->finish_us += esp_timer_get_time() - started;
-    board_present_frame_end();
-    const bool released = finish_pose(drained == ESP_OK, ok);
-#ifdef MSP2807_HOME_DISPLAY
-    if (mirror) msp2807_mirror_end(ok && drained == ESP_OK && released);
-#endif
+    const bool released = finish_pose(drained == ESP_OK, split ? shown : ok);
 #ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
-    if(timing==&probe.benchmark_timing && ok && drained==ESP_OK && released){
+    if(timing==&probe.benchmark_timing && shown && released){
         probe.drained_rects+=frame_rects;probe.drained_pixels+=frame_pixels;
         probe.cache_overflows+=exact_pixels.overflow;
     }
-    const bool completed = ok && drained == ESP_OK && released && !board_capture_active();
+    const bool completed = shown && released && (split || !board_capture_active());
 #ifdef AYATSURI_RASTER_TEST
     if (completed) {
         if (damage.full && probe.displayed_pose < 0 && probe.checked == 0)
@@ -781,9 +881,21 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
     }
 #endif
     ay_exact_finish(&exact_pixels,completed);
-    ay_damage_finish(&displayed,&damage,board_panel_write_epoch(),DAMAGE_LABEL,completed);
+    ay_damage_finish(&displayed,&damage,split ? 0 : board_panel_write_epoch(),scene_label,completed);
 #endif
-    if (timing==&probe.benchmark_timing && ok && released && frame.fast) ++probe.flat_completed;
+    if (timing==&probe.benchmark_timing && shown && released && frame.fast) ++probe.flat_completed;
+#ifdef MSP2807_HOME_DISPLAY
+    if (split) {
+#ifdef AYATSURI_CHARACTERS
+        const char *status[4] = {label, hud[0], hud[1], hud[2]};
+#else
+        const char *status[4] = {label, "", "", ""};
+#endif
+        // Ending the external frame first keeps the guide out of its RGB565 stream.
+        if (!present_controls(status)) return false;
+        if (probe.phase == PREFLIGHT || probe.phase == BENCHMARK) return shown && released;
+    }
+#endif
     return ok && drained == ESP_OK && released;
 }
 
@@ -1133,7 +1245,8 @@ int64_t ayatsuri_pose_dma_probe_step(uint32_t generation, ay_companion_command c
     redraw_held = redraw_held || command == AY_COMPANION_NEXT_EMOTE || command == AY_COMPANION_NEXT_BACKGROUND;
 #endif
 #ifdef MSP2807_HOME_DISPLAY
-    redraw_held = redraw_held || (!select_pose && msp2807_mirror_retry_due());
+    redraw_held = redraw_held || (!select_pose && msp2807_mirror_ready() &&
+                  (msp2807_mirror_retry_due() || guide_overlay_visible() != probe.guide_overlay));
 #endif
     if (!is_capture && !testing && redraw_held && probe.held_pose >= 0) {
         inspect_pose = probe.held_pose;

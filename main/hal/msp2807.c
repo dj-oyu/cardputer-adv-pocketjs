@@ -268,9 +268,14 @@ static struct {
     int64_t retry_at;
 } mirror;
 
+bool msp2807_mirror_ready(void)
+{
+    return writer != NULL;
+}
+
 bool msp2807_mirror_begin(uint32_t generation)
 {
-    if (!writer || esp_timer_get_time() < mirror.retry_at) return false;
+    if (!msp2807_mirror_ready() || esp_timer_get_time() < mirror.retry_at) return false;
 #ifdef MSP2807_HOME_ANIMATION
     if (atomic_load(&animation_active)) return false;
 #else
@@ -355,9 +360,9 @@ void msp2807_mirror_rect(int x, int y, int cols, int rows, const uint16_t *pixel
     mirror.error = err;
 }
 
-void msp2807_mirror_end(bool accepted)
+bool msp2807_mirror_end(bool accepted)
 {
-    if (!mirror.active) return;
+    if (!mirror.active) return false;
     esp_err_t err = mirror.error;
     if (mirror.panel) {
         const esp_err_t removed = spi_bus_remove_device(mirror.panel);
@@ -375,8 +380,10 @@ void msp2807_mirror_end(bool accepted)
         mirror.displayed_generation = mirror.generation;
         mirror.retry_at = 0;
     }
+    const bool completed = !needs_full_frame;
     mirror.active = false;
     xSemaphoreGive(available);
+    return completed;
 }
 
 static esp_err_t show_frame(void)
@@ -406,7 +413,7 @@ _Static_assert(MSP2807_BAND_H % SURFACE_STRIP_ROWS == 0, "whole strips per band"
 
 bool msp2807_surface_ready(void)
 {
-    return writer != NULL;
+    return msp2807_mirror_ready();
 }
 
 static esp_err_t paint_surface_rows(spi_device_handle_t panel, int y, int bottom,

@@ -16,7 +16,7 @@
 
 ## 外部LCD
 
-`-DMSP2807_HOME_DISPLAY=ON` でビルドすると、標準のPet Companionとネイティブ版Ayatsuriの画面をMSP2807にも表示します。内蔵LCDの240×135を外部LCDの中央に320×180で表示し、上下に30ピクセルずつ黒帯を置きます。Backでホームに戻ると、外部LCDもホーム表示に戻ります。
+`-DMSP2807_HOME_DISPLAY=ON` でビルドすると、ネイティブ版Ayatsuriの操作案内と現在の状態は内蔵LCDに、キャラクター・漫符・背景はMSP2807に表示します。標準の2D版は両方のLCDに同じ画面を表示します。MSP2807では、どちらも中央の320×180を使用します。Backでホームに戻ると、外部LCDもホーム表示に戻ります。
 
 3体入りの `sdkconfig.variant.ay_characters` と併用すると、背景7種を同梱した構成は3 MiBのアプリ領域を超えます。`-DAYATSURI_BACKGROUND_DIR=<空のディレクトリの絶対パス>` を指定すると、3体を残して背景パックを省けます。
 
@@ -116,7 +116,7 @@ brokerのモデル入りソースには、生成した `hone_track_asset.h` と 
 | M | 次のモーション（クリップ） |
 | Space／Enter | 再生に戻る／ベンチマーク |
 
-左上の4行に、キャラクターとクリップ、表情、漫符、状態を出す。右側は漫符の置き場なので空けてある。ベンチマーク中は漫符を外し、終わると表情と漫符を元に戻す。
+内蔵LCDにキャラクターとクリップ、表情、漫符、状態を出す。内蔵LCDだけで使う場合は、キャラクターと同じ画面の左上4行に表示する。ベンチマーク中は漫符を外し、終わると表情と漫符を元に戻す。
 
 `.hca` は [`export_character_track.py`](../../tools/ayatsuri/asset/export_character_track.py) が Blender の評価済みメッシュから作る。`pip install bpy`（Blender 5.1 でも 4.3 製の `.blend` が開ける）か `blender -b` で動く。
 
