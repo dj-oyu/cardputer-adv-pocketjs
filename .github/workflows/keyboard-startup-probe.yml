@@ -88,6 +88,8 @@ jobs:
           # The kobako rename (f4eb867) renamed the options (POCKET_* -> KOBAKO_*,
           # POCKET_VM_* -> QJS_LEAN_*) and the diagnostics menu; against main the
           # Kconfig diff is names only. Hash from CI at 8ced5c8.
+          # EPUB JPEG PIE defaults to y and its timing probe defaults to n.
+          # Removing just those entries reproduces the preceding pin.
           lines=(b/'sdkconfig').read_text().splitlines(keepends=True)
           for off in ('# CONFIG_KOBAKO_SHIKI_MEMSTAT is not set','# CONFIG_KOBAKO_QJS_PGO is not set',('# CONFIG_KOBAKO_QJS_HOTCOLD is not set','CONFIG_KOBAKO_QJS_HOTCOLD=y'),('# CONFIG_KOBAKO_NATIVE_HOTCOLD is not set','CONFIG_KOBAKO_NATIVE_HOTCOLD=y'), '# CONFIG_KOBAKO_KASANE_AB is not set', '# CONFIG_KOBAKO_FIXED_RANDOM_SEED is not set', '# CONFIG_KOBAKO_SHIKI_DEBUG is not set', ('# CONFIG_KOBAKO_DERBY_SER_PIE is not set', 'CONFIG_KOBAKO_DERBY_SER_PIE=y'), '# CONFIG_KOBAKO_DERBY_SER_PIE_IRAM is not set', '# CONFIG_KOBAKO_DERBY_SER_PIE_SELFTEST is not set', '# CONFIG_KOBAKO_DERBY_SER_PROBE is not set', '# CONFIG_KOBAKO_DERBY_SER_IRAM is not set'):
               i=next(i for i,l in enumerate(lines) if l.startswith(off))
@@ -108,7 +110,7 @@ jobs:
               del lines[i]
               if i and lines[i-1].startswith('# default:'):del lines[i-1]
           digest=hashlib.sha256(''.join(lines).encode()).hexdigest();print('sdkconfig pin',digest)
-          assert digest=='367dfcf3d2eb05eaa83adc68db5a6111e9c930abf67590aa0289fd87dd9af893'
+          assert digest=='fd497f1449ea71bf4497d83ea541e3d8f62b225a52afb6fdfbedeb68da0b6c5a'
           # The partition table moved with the Companion characters: storage shrank from
           # 0x270000 to 0xC0000 and the unused tail became ay_chars (0x650000, 0x1B0000).
           # The old pin (5acbaec1...) is the table built from the previous partitions.csv;
