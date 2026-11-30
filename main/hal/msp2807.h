@@ -11,6 +11,13 @@ typedef enum {
 
 #ifdef MSP2807_HOME_DISPLAY
 void msp2807_home_init(void);
+// Scope a mirror to one foreground render. Source rectangles use native
+// RGB565, with pixels pointing to the first pixel of the rectangle.
+bool msp2807_mirror_begin(uint32_t generation);
+bool msp2807_mirror_full(void);
+bool msp2807_mirror_retry_due(void);
+void msp2807_mirror_rect(int x, int y, int cols, int rows, const uint16_t *pixels, int stride);
+void msp2807_mirror_end(bool accepted);
 #ifdef MSP2807_HOME_ANIMATION
 void msp2807_home_resume(msp2807_scene scene, int tilt_x);
 enum { MSP2807_WIDTH = 320, MSP2807_HEIGHT = 240, MSP2807_BAND_H = 16,

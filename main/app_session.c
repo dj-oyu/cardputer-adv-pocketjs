@@ -1,6 +1,7 @@
 #include "derby_detail.h"
 #include "app_session.h"
 #include "board.h"
+#include "msp2807.h"
 #include "kobako/guest.h"
 #include "kobako/guest_quickjs.h"
 #include "jsconsole.h"
@@ -3040,6 +3041,14 @@ static esp_err_t present_frame_body(void) {
 #endif
         ksn_result advanced=kobako_kasane_advance((uint64_t)esp_timer_get_time());
         if(advanced!=KSN_OK&&advanced!=KSN_BUSY)return ESP_FAIL;
+#ifdef MSP2807_HOME_DISPLAY
+        const bool mirror=!overlay_session && !strcmp(app_registry_current()->id,"local.companion") &&
+                          msp2807_mirror_begin(app_run_generation());
+        if(mirror) {
+            may_defer=false;
+            if(msp2807_mirror_full())kobako_kasane_invalidate();
+        }
+#endif
         pf_display=(kasane_display_t){0};
         // Offering present_rect is what lets the renderer composite only the
         // damaged columns of a band. It is withdrawn while board_capture is
@@ -3069,18 +3078,29 @@ static esp_err_t present_frame_body(void) {
         // that none is showing; present_ack turns them back on.
         if(may_defer) board_host_overlays=false;
         kobako_kasane_present_begin(&present_job);
-        disp_start(present_run,present_ack,frame_bd_disp_on_task()&&!board_capture_active());
+        bool on_display_task=frame_bd_disp_on_task()&&!board_capture_active();
+#ifdef MSP2807_HOME_DISPLAY
+        // Keep the external SPI writes on the UI task that opened the mirror.
+        on_display_task=on_display_task&&!mirror;
+#endif
+        disp_start(present_run,present_ack,on_display_task);
         if(may_defer) {
             pf_deferred=true;
             frame_bd_deferred();
             return ESP_OK;
         }
         disp_join();
+#ifdef MSP2807_HOME_DISPLAY
+        if(mirror)msp2807_mirror_end(pf_result==KSN_OK);
+#endif
         return present_account(pf_result);
 #else
         (void)may_defer;
         ksn_result result=kobako_kasane_present(&pf_port,&pf_stats);
         board_present_frame_end();
+#ifdef MSP2807_HOME_DISPLAY
+        if(mirror)msp2807_mirror_end(result==KSN_OK);
+#endif
         pf_end=esp_timer_get_time();
         return present_account(result);
 #endif

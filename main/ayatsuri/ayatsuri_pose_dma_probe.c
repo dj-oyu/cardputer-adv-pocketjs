@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/board.h"
+#include "hal/msp2807.h"
 #include "ui/paint.h"
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
@@ -565,6 +566,9 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
         timing->geometry_us += frame.geometry_us;
     }
 
+#ifdef MSP2807_HOME_DISPLAY
+    const bool mirror = msp2807_mirror_begin(probe.generation);
+#endif
     bool ok = true;
 #ifdef AYATSURI_CHARACTERS
     char hud[4][13], damage_key[48];
@@ -576,6 +580,9 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
 #ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
     if (hone_present(&snapshot, &presentation) != HONE_OK) {
         finish_pose(true, false);
+#ifdef MSP2807_HOME_DISPLAY
+        if (mirror) msp2807_mirror_end(false);
+#endif
         return false;
     }
     unsigned frame_rects=0,frame_pixels=0;
@@ -583,6 +590,9 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
     ay_exact_begin(&exact_pixels);
     bool overlay=pet_hub_alert_shown() || sound_capture_active();
     bool force_full=board_capture_active() || pose<0;
+#ifdef MSP2807_HOME_DISPLAY
+    force_full=force_full || msp2807_mirror_full();
+#endif
 #ifdef COMPANION_MOTION
     /* Transmit the full inspection frame used by the RGB565 comparison. */
     force_full=force_full || (probe.phase==PREFLIGHT && pose>=0 && pose<3);
@@ -748,6 +758,9 @@ static bool present_pose_impl(int pose, const char *label, frame_timing *timing)
     if (timing) timing->finish_us += esp_timer_get_time() - started;
     board_present_frame_end();
     const bool released = finish_pose(drained == ESP_OK, ok);
+#ifdef MSP2807_HOME_DISPLAY
+    if (mirror) msp2807_mirror_end(ok && drained == ESP_OK && released);
+#endif
 #ifdef CONFIG_AYATSURI_LIVE_DMA_PROBE
     if(timing==&probe.benchmark_timing && ok && drained==ESP_OK && released){
         probe.drained_rects+=frame_rects;probe.drained_pixels+=frame_pixels;
@@ -1118,6 +1131,9 @@ int64_t ayatsuri_pose_dma_probe_step(uint32_t generation, ay_companion_command c
 #endif
 #ifdef AYATSURI_CHARACTERS
     redraw_held = redraw_held || command == AY_COMPANION_NEXT_EMOTE || command == AY_COMPANION_NEXT_BACKGROUND;
+#endif
+#ifdef MSP2807_HOME_DISPLAY
+    redraw_held = redraw_held || (!select_pose && msp2807_mirror_retry_due());
 #endif
     if (!is_capture && !testing && redraw_held && probe.held_pose >= 0) {
         inspect_pose = probe.held_pose;

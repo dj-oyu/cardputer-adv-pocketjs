@@ -259,6 +259,126 @@ static esp_err_t prepare_panel(spi_device_handle_t panel)
     return err;
 }
 
+static struct {
+    spi_device_handle_t panel;
+    uint32_t generation, displayed_generation;
+    int full_rows;
+    bool active, full;
+    esp_err_t error;
+    int64_t retry_at;
+} mirror;
+
+bool msp2807_mirror_begin(uint32_t generation)
+{
+    if (!writer || esp_timer_get_time() < mirror.retry_at) return false;
+#ifdef MSP2807_HOME_ANIMATION
+    if (atomic_load(&animation_active)) return false;
+#else
+    if (snapshot) return false;
+#endif
+    xSemaphoreTake(available, portMAX_DELAY);
+    mirror.generation = generation;
+    mirror.full = needs_full_frame || mirror.displayed_generation != generation;
+    mirror.full_rows = 0;
+    mirror.error = ESP_OK;
+    mirror.active = true;
+    return true;
+}
+
+bool msp2807_mirror_full(void)
+{
+    return mirror.active && mirror.full;
+}
+
+bool msp2807_mirror_retry_due(void)
+{
+    return mirror.retry_at && esp_timer_get_time() >= mirror.retry_at;
+}
+
+static esp_err_t mirror_clear_rows(spi_device_handle_t panel, int top, int bottom)
+{
+    memset(line_pixels, 0, sizeof(line_pixels));
+    esp_err_t err = begin_pixel_write(panel, top, bottom);
+    for (int y = top; y < bottom && err == ESP_OK; ++y)
+        err = send(panel, line_pixels, sizeof(line_pixels));
+    gpio_set_level(EXT_CS, 1);
+    return err;
+}
+
+void msp2807_mirror_rect(int x, int y, int cols, int rows, const uint16_t *pixels, int stride)
+{
+    if (!mirror.active || mirror.error != ESP_OK) return;
+    const bool first = mirror.panel == NULL;
+    if (mirror.full) {
+        // Only accept a repair after the source has supplied every full row.
+        if (x != 0 || cols != LCD_W || y != mirror.full_rows) return;
+        mirror.full_rows += rows;
+    }
+    esp_err_t err = ESP_OK;
+    if (first && needs_full_frame) err = configure_pins();
+    if (first && err == ESP_OK) err = add_panel(&mirror.panel, HOME_WRITE_HZ);
+    if (err == ESP_OK) err = spi_device_acquire_bus(mirror.panel, portMAX_DELAY);
+    if (err != ESP_OK) {
+        mirror.error = err;
+        return;
+    }
+    if (first) err = prepare_panel(mirror.panel);
+    if (first && mirror.full && err == ESP_OK)
+        err = mirror_clear_rows(mirror.panel, 0, INSET);
+    if (first && mirror.full && err == ESP_OK)
+        err = mirror_clear_rows(mirror.panel, HEIGHT - INSET, HEIGHT);
+
+    // Output pixel p samples source floor(3*p/4). Use the inverse bounds
+    // so adjacent dirty rectangles update exactly the same pixels as a full frame.
+    const int left = (x * 4 + 2) / 3;
+    const int right = ((x + cols) * 4 + 2) / 3;
+    const int top = (y * 4 + 2) / 3;
+    const int bottom = ((y + rows) * 4 + 2) / 3;
+    if (err == ESP_OK) err = begin_pixel_window(mirror.panel, left, right, INSET + top, INSET + bottom);
+    int scaled_row = -1;
+    for (int py = top; py < bottom && err == ESP_OK; ++py) {
+        const int row = py * 3 / 4 - y;
+        if (row != scaled_row) {
+            const uint16_t *src = pixels + row * stride;
+            uint8_t *out = line_pixels;
+            for (int px = left; px < right; ++px) {
+                const uint16_t color = src[px * 3 / 4 - x];
+                *out++ = color >> 8;
+                *out++ = color & 255;
+            }
+            scaled_row = row;
+        }
+        err = send(mirror.panel, line_pixels, (size_t)(right - left) * 2);
+    }
+    gpio_set_level(EXT_CS, 1);
+    spi_device_release_bus(mirror.panel);
+    mirror.error = err;
+}
+
+void msp2807_mirror_end(bool accepted)
+{
+    if (!mirror.active) return;
+    esp_err_t err = mirror.error;
+    if (mirror.panel) {
+        const esp_err_t removed = spi_bus_remove_device(mirror.panel);
+        if (err == ESP_OK) err = removed;
+        mirror.panel = NULL;
+        if (err == ESP_OK && accepted && (!mirror.full || mirror.full_rows == LCD_H))
+            err = gpio_set_level(EXT_BL, 1);
+    }
+    if (err != ESP_OK) {
+        mirror.retry_at = esp_timer_get_time() + MEMORY_RETRY_US;
+        ESP_LOGW(TAG, "Mirror SPI error: %s", esp_err_to_name(err));
+    }
+    needs_full_frame = err != ESP_OK || !accepted || (mirror.full && mirror.full_rows != LCD_H);
+    if (!needs_full_frame) {
+        mirror.displayed_generation = mirror.generation;
+        mirror.retry_at = 0;
+    }
+    mirror.active = false;
+    xSemaphoreGive(available);
+}
+
 static esp_err_t show_frame(void)
 {
     spi_device_handle_t panel = NULL;
