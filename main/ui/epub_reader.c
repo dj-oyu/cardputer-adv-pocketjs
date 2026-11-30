@@ -1,6 +1,8 @@
 #include "epub_reader.h"
 #include "sdkconfig.h"
 #include "epub.h"
+#include "epub_resample.h"
+#include "fonts.h"
 #include "jpfont.h"
 #include "msp2807.h"
 #include "paint.h"
@@ -10,6 +12,7 @@
 #endif
 #include "rgb565_fill.h"
 #include "sd_media.h"
+#include "shell.h"
 #include "utf8.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -22,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -31,7 +35,8 @@
 enum {
     BOOK_ROWS = 15, LINE_BYTES = 112, LINE_HEIGHT = 14,
     PAGE_TOP = 19, PAGE_LEFT = 13, PAGE_COLS_WIDE = 294, PAGE_COLS_SMALL = 214,
-    CODE_LEFT = 6, CODE_TAB = 4,
+    CODE_LEFT = 6, CODE_TAB = 4, CHROME_US = 4000000,
+    NARROW_ROWS = 7, MENU_ROWS = 5, FOOTER_ROWS = 13,
     PICTURE_MAX_W = 160, PICTURE_MAX_H_WIDE = 120, PICTURE_MAX_H_SMALL = 100,
     PICTURE_PAD = 2, PICTURE_MIN_ROWS_WIDE = 4, PICTURE_MIN_ROWS_SMALL = 3
 };
@@ -43,7 +48,7 @@ enum {
     DETAIL_CACHE_COLUMNS = DETAIL_WIDTH / DETAIL_STEP, DETAIL_CACHE_BANDS = MSP2807_BANDS,
     DETAIL_TILE_BYTES = DETAIL_STEP * MSP2807_BAND_H * sizeof(uint16_t),
     DETAIL_PENDING_COLUMNS = 3, DETAIL_MAX_SCROLL_COLUMNS = 3 * DETAIL_STEP,
-    DETAIL_NATIVE_ZOOM = 4
+    DETAIL_NATIVE_ZOOM = 4, DETAIL_WIDTH_ZOOM = EPUB_IMAGE_SCALE_COUNT + 1
 };
 _Static_assert(DETAIL_WIDTH % DETAIL_STEP == 0 && DETAIL_STEP == (int)MSP2807_BAND_H &&
                DETAIL_TILE_BYTES == 512, "detail scroll tiles must have whole SD sectors");
@@ -56,8 +61,46 @@ typedef struct {
     unsigned num, den;
 } detail_scale_t;
 
-static const unsigned detail_percent[] = {0, 25, 50, 75, 100, 150, 200};
+typedef struct {
+    unsigned x, y, w, h;
+    unsigned band;
+    uint16_t *pixels;
+} picture_band_t;
+
+static const picture_band_t *picture_band_paint;
+static void page_refine_cancel(void);
+static bool page_refine_pending(void);
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+static epub_resample_mode_t picture_scale_mode;
 #endif
+#endif
+
+const epub_image_scale_t epub_image_scales[EPUB_IMAGE_SCALE_COUNT] = {
+    {"25%", 25}, {"50%", 50}, {"75%", 75}, {"100%", 100}, {"150%", 150}, {"200%", 200}
+};
+const char *const epub_image_views[EPUB_IMAGE_VIEW_COUNT] = {
+    [EPUB_IMAGE_FULL_PAGE] = "FULL PAGE",
+    [EPUB_IMAGE_FIT_WIDTH] = "FIT WIDTH",
+    [EPUB_IMAGE_FIXED_SCALE] = "FIXED SCALE"
+};
+static unsigned default_image_view, default_image_scale;
+static const unsigned font_sizes[] = {100, 125, 150};
+enum { FONT_SIZE_COUNT = sizeof(font_sizes) / sizeof(font_sizes[0]) };
+static unsigned font_size;
+
+typedef enum {
+    MENU_NONE, MENU_ROOT, MENU_CHAPTER, MENU_FONT, MENU_IMAGE, MENU_SCALE
+} reader_menu_t;
+
+unsigned epub_reader_image_view(void) { return default_image_view; }
+void epub_reader_set_image_view(unsigned value) {
+    default_image_view = value < EPUB_IMAGE_VIEW_COUNT ? value : EPUB_IMAGE_FULL_PAGE;
+}
+
+unsigned epub_reader_image_scale(void) { return default_image_scale; }
+void epub_reader_set_image_scale(unsigned value) {
+    default_image_scale = value < EPUB_IMAGE_SCALE_COUNT ? value : 0;
+}
 
 typedef struct {
     uint32_t key, size, chapter, offset;
@@ -67,12 +110,19 @@ typedef struct {
     char path[EPUB_MEMBER_PATH_MAX];
     uint32_t offset;
     unsigned width, height, caption_rows;
+    epub_raster_t format;
 } pending_picture_t;
+
+typedef struct {
+    uint16_t x;
+    uint8_t left, right, align;
+} reader_line_layout_t;
 
 static struct {
     pickmodal_t picker;
     char dir[SD_FSPATH_MAX], filename[sizeof(((struct dirent *)0)->d_name)];
     char lines[BOOK_ROWS][LINE_BYTES];
+    reader_line_layout_t line_layout[BOOK_ROWS];
     char carry[LINE_BYTES];
     pending_picture_t pending_picture;
     struct {
@@ -94,7 +144,8 @@ static struct {
         const char *detail_notice;
         unsigned cache_column, cache_band;
         detail_patch_t patches[DETAIL_PENDING_COLUMNS];
-        bool detail, detail_shown, cache_valid;
+        bool detail, detail_shown, detail_overview, compact_thumbnail, cache_valid, auto_detail;
+        bool default_view_checked;
 #ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
         bool scalar_idct, repeat_detail;
 #endif
@@ -112,6 +163,10 @@ static struct {
     uint16_t code_rows, wrapped_rows;
     const char *notice;
     epub_result_t problem;
+    int64_t chrome_until;
+    reader_menu_t menu;
+    unsigned menu_choice;
+    bool chrome_dirty;
     bool wide, literal, dirty, external_dirty;
 } reader = {
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
@@ -165,6 +220,16 @@ static bool is_book(const char *name, size_t n) {
 
 static void mark_dirty(void) {
     reader.dirty = reader.external_dirty = true;
+}
+
+static bool timed_chrome_visible(void) {
+    return reader.menu != MENU_NONE || reader.chrome_until != 0;
+}
+
+static void show_chrome(void) {
+    reader.chrome_dirty |= !timed_chrome_visible();
+    reader.chrome_until = esp_timer_get_time() + CHROME_US;
+    reader.dirty = true;
 }
 
 static void sd_failure(void) {
@@ -292,6 +357,7 @@ static void close_detail_file(void) {
 
 static void clear_picture(void) {
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+    page_refine_cancel();
     close_detail_file();
 #endif
     free(reader.picture.pixels);
@@ -306,6 +372,9 @@ static void release_book(void) {
     reader.pending_picture.path[0] = 0;
     epub_close(reader.book);
     reader.book = NULL;
+    reader.menu = MENU_NONE;
+    reader.chrome_until = 0;
+    reader.chrome_dirty = false;
     if (reader.file && sd_media_file_close_safe(reader.generation)) fclose(reader.file);
     reader.file = NULL;
 }
@@ -335,12 +404,43 @@ static void consume(void) {
     reader.next = epub_next(reader.book, &reader.literal);
 }
 
-static int glyph_width(uint32_t cp, const char encoded[4], unsigned size) {
+static unsigned font_dimension(unsigned n) {
+    return (n * font_sizes[font_size] + 50) / 100;
+}
+
+static unsigned line_height(void) {
+    return font_dimension(LINE_HEIGHT);
+}
+
+static unsigned page_body_height(void) {
+    return (reader.wide ? BOOK_ROWS : NARROW_ROWS) * LINE_HEIGHT;
+}
+
+static unsigned picture_body_height(void) {
+    return reader.picture.standalone ? page_body_height() : reader.picture.rows * line_height();
+}
+
+static unsigned glyph_width(uint32_t cp, const char encoded[4], unsigned size) {
     const epub_glyph_t *extra = extra_glyph(cp);
-    if (extra) return extra->advance;
-    if (!jpfont_ready(JPFONT_TEXT)) return 6;
+    if (extra) return font_dimension(extra->advance);
+    if (!jpfont_ready(JPFONT_TEXT)) return font_dimension(6);
     size_t advance;
-    return (int)jpfont_advance(JPFONT_TEXT, encoded, size, 0, &advance);
+    return font_dimension(jpfont_advance(JPFONT_TEXT, encoded, size, 0, &advance));
+}
+
+static int line_text_width(const char *text, size_t len) {
+    int width = 0;
+    for (size_t pos = 0; pos < len;) {
+        size_t n;
+        uint32_t cp = utf8_decode(text, len, pos, &n);
+        width += glyph_width(cp, text + pos, n);
+        pos += n;
+    }
+    return width;
+}
+
+static bool same_layout(epub_text_layout_t a, epub_text_layout_t b) {
+    return a.left == b.left && a.right == b.right && a.align == b.align;
 }
 
 static uint32_t position(void) {
@@ -350,6 +450,7 @@ static uint32_t position(void) {
 }
 
 typedef struct {
+    epub_t *book;
     unsigned rows, limit, width, used, bytes, gap, gap_width;
 } caption_measure_t;
 
@@ -363,7 +464,9 @@ static bool measure_caption_scalar(void *context, uint32_t cp) {
     char encoded[4];
     unsigned size = epub_encode(cp, encoded);
     unsigned glyph = glyph_width(cp, encoded, size);
-    if (!m->bytes || m->bytes + size >= LINE_BYTES || m->used + glyph > m->width) {
+    epub_text_layout_t layout = epub_text_layout(m->book);
+    unsigned available = m->width - layout.left - layout.right;
+    if (!m->bytes || m->bytes + size >= LINE_BYTES || m->used + glyph > available) {
         if (m->rows == m->limit) return false;
         m->rows++;
         if (m->gap && cp > ' ' && cp < 0x7f) {
@@ -388,9 +491,9 @@ static void queue_picture(unsigned width, unsigned rows) {
     strcpy(p->path, epub_image_path(reader.book));
     consume();
     while (!reader.literal && (reader.next == ' ' || reader.next == '\n')) consume();
-    if (epub_image_dimensions(reader.book, p->path, &p->width, &p->height) != EPUB_OK)
+    if (epub_image_info(reader.book, p->path, &p->width, &p->height, &p->format) != EPUB_OK)
         p->width = p->height = 0;
-    caption_measure_t caption = {.limit = rows, .width = width};
+    caption_measure_t caption = {.book = reader.book, .limit = rows, .width = width};
     epub_visit_caption(reader.book, reader.next, measure_caption_scalar, &caption);
     p->caption_rows = caption.rows;
 }
@@ -413,9 +516,10 @@ static unsigned place_picture(unsigned row, unsigned rows, unsigned body_width) 
     const unsigned remaining = rows - row;
     const bool text_after = reader.next && reader.next != EPUB_IMAGE;
     const bool standalone = !row && !text_after;
+    const unsigned line_h = line_height();
     unsigned w = p->width, h = p->height;
-    if (w && h) fit_picture(&w, &h, body_width, rows * LINE_HEIGHT - 2 * PICTURE_PAD);
-    unsigned preferred = h ? (h + 2 * PICTURE_PAD + LINE_HEIGHT - 1) / LINE_HEIGHT :
+    if (w && h) fit_picture(&w, &h, body_width, page_body_height() - 2 * PICTURE_PAD);
+    unsigned preferred = h ? (h + 2 * PICTURE_PAD + line_h - 1) / line_h :
                              (rows + 1) / 2;
     unsigned minimum = reader.wide ? PICTURE_MIN_ROWS_WIDE : PICTURE_MIN_ROWS_SMALL;
     if (minimum > preferred) minimum = preferred;
@@ -426,7 +530,8 @@ static unsigned place_picture(unsigned row, unsigned rows, unsigned body_width) 
     if (row && remaining < minimum + following) return 0;
     unsigned allocated = standalone ? rows : remaining - following;
     if (!standalone && allocated > preferred) allocated = preferred;
-    if (w && h) fit_picture(&w, &h, body_width, allocated * LINE_HEIGHT - 2 * PICTURE_PAD);
+    const unsigned height = standalone ? page_body_height() : allocated * line_h;
+    if (w && h) fit_picture(&w, &h, body_width, height - 2 * PICTURE_PAD);
     strcpy(reader.picture.path, p->path);
     p->path[0] = 0;
     reader.picture.row = row;
@@ -435,6 +540,11 @@ static unsigned place_picture(unsigned row, unsigned rows, unsigned body_width) 
     reader.picture.frame_height = h;
     reader.picture.caption_rows = p->caption_rows;
     reader.picture.standalone = standalone;
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+    reader.picture.source_width = p->width;
+    reader.picture.source_height = p->height;
+    reader.picture.format = p->format;
+#endif
     return allocated;
 }
 
@@ -443,7 +553,7 @@ static void compose_page(void) {
     reader.mark.offset = position();
     reader.lines_used = 0;
     reader.code_rows = reader.wrapped_rows = 0;
-    const unsigned rows = reader.wide ? BOOK_ROWS : 7;
+    const unsigned rows = page_body_height() / line_height();
     const int width = reader.wide ? PAGE_COLS_WIDE : PAGE_COLS_SMALL;
     for (unsigned row = 0; row < rows &&
          (reader.next || reader.carry_len || reader.pending_picture.path[0]); row++) {
@@ -466,21 +576,24 @@ static void compose_page(void) {
         }
         const bool code = reader.literal;
         const bool caption = epub_in_caption(reader.book);
-        const int available = width - (code ? CODE_LEFT : 0);
+        const epub_text_layout_t layout = epub_text_layout(reader.book);
+        const int available = width - layout.left - layout.right - (code ? CODE_LEFT : 0);
         if (code) {
             reader.code_rows |= 1u << row;
             if (reader.code_x) reader.wrapped_rows |= 1u << row;
         } else reader.code_x = 0;
         reader.carry_len = 0;
         while (reader.next && reader.next != '\n' && reader.next != EPUB_IMAGE &&
-               reader.literal == code && epub_in_caption(reader.book) == caption) {
+               reader.literal == code && epub_in_caption(reader.book) == caption &&
+               same_layout(layout, epub_text_layout(reader.book))) {
             char encoded[4];
             unsigned size;
             int glyph;
             if (reader.next == '\t') {
-                size = CODE_TAB - reader.code_x / 6 % CODE_TAB;
+                const unsigned space = font_dimension(6);
+                size = CODE_TAB - reader.code_x / space % CODE_TAB;
                 memset(encoded, ' ', size);
-                glyph = 6 * (int)size;
+                glyph = space * size;
             } else {
                 size = epub_encode(reader.next, encoded);
                 glyph = glyph_width(reader.next, encoded, size);
@@ -510,6 +623,13 @@ static void compose_page(void) {
         }
         while (!code && len && line[len - 1] == ' ') len--;
         line[len] = 0;
+        const epub_align_t align = code ? EPUB_ALIGN_LEFT : layout.align;
+        int left = PAGE_LEFT + layout.left + (code ? CODE_LEFT : 0);
+        if (len && align != EPUB_ALIGN_LEFT) {
+            int spare = available - line_text_width(line, len);
+            if (spare > 0) left += align == EPUB_ALIGN_CENTER ? spare / 2 : spare;
+        }
+        reader.line_layout[row] = (reader_line_layout_t){left, layout.left, layout.right, align};
         if (len || code) reader.lines_used = row + 1;
     }
     reader.problem = epub_result(reader.book);
@@ -541,9 +661,20 @@ static bool reset_chapter(unsigned chapter) {
 }
 
 static void announce_page(void) {
-    ESP_LOGI(TAG, "PAGE chapter=%u page=%u offset=%lu lines=%u wide=%d result=%d",
+    unsigned centered = 0, right_aligned = 0, indented = 0;
+    for (unsigned i = 0; i < reader.lines_used; i++) {
+        if (reader.picture.rows && i == reader.picture.row) {
+            i += reader.picture.rows - 1;
+            continue;
+        }
+        const reader_line_layout_t *line = &reader.line_layout[i];
+        centered += line->align == EPUB_ALIGN_CENTER;
+        right_aligned += line->align == EPUB_ALIGN_RIGHT;
+        indented += line->left || line->right;
+    }
+    ESP_LOGI(TAG, "PAGE chapter=%u page=%u offset=%lu lines=%u wide=%d result=%d center=%u right=%u inset=%u",
              (unsigned)reader.mark.chapter + 1, reader.page + 1, (unsigned long)reader.mark.offset,
-             reader.lines_used, reader.wide, reader.problem);
+             reader.lines_used, reader.wide, reader.problem, centered, right_aligned, indented);
 }
 
 static void present_chapter(unsigned chapter, uint32_t target) {
@@ -626,9 +757,17 @@ static void open_selection(void) {
     reader.wide = external_ready();
     ESP_LOGI(TAG, "OPEN chapters=%u", epub_chapter_count(reader.book));
     present_readable(resume ? (int)saved.chapter : 0, 1, resume ? saved.offset : 0);
+    if (reader.book) show_chrome();
 }
 
 void epub_reader_open(void) {
+    nvs_handle_t handle;
+    uint8_t saved;
+    if (nvs_open("epub", NVS_READONLY, &handle) == ESP_OK) {
+        if (nvs_get_u8(handle, "font_size", &saved) == ESP_OK && saved < FONT_SIZE_COUNT)
+            font_size = saved;
+        nvs_close(handle);
+    }
     reader.wide = external_ready();
     strcpy(reader.dir, SD_MOUNT_POINT);
     library();
@@ -657,8 +796,10 @@ static bool library_key(const keystroke_t *key) {
 
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
 static detail_scale_t detail_scale(unsigned zoom) {
-    if (zoom) return (detail_scale_t){detail_percent[zoom], 100};
     unsigned w = reader.picture.source_width, h = reader.picture.source_height;
+    if (zoom == DETAIL_WIDTH_ZOOM)
+        return w > DETAIL_WIDTH ? (detail_scale_t){DETAIL_WIDTH, w} : (detail_scale_t){1, 1};
+    if (zoom) return (detail_scale_t){epub_image_scales[zoom - 1].percent, 100};
     if (w <= DETAIL_WIDTH && h <= DETAIL_HEIGHT) return (detail_scale_t){1, 1};
     if (DETAIL_WIDTH * h <= DETAIL_HEIGHT * w)
         return (detail_scale_t){DETAIL_WIDTH, w};
@@ -675,15 +816,26 @@ static unsigned detail_pan(unsigned pos, unsigned size, unsigned visible, int mo
     return next <= 0 ? 0 : (unsigned)next > limit ? limit : (unsigned)next;
 }
 
-static void detail_change_zoom(int step) {
-    int next = (int)reader.picture.zoom + step;
-    const detail_scale_t fit = detail_scale(0);
-    while (next > 0 && next < DETAIL_NATIVE_ZOOM &&
-           detail_percent[next] * fit.den <= 100 * fit.num)
-        next += step;
-    if (next < 0 || next >= (int)(sizeof(detail_percent) / sizeof(*detail_percent))) return;
+static int compare_scale(detail_scale_t a, detail_scale_t b) {
+    unsigned lhs = a.num * b.den, rhs = b.num * a.den;
+    return (lhs > rhs) - (lhs < rhs);
+}
 
-    const detail_scale_t before = detail_scale(reader.picture.zoom), after = detail_scale(next);
+static void detail_change_zoom(int step) {
+    unsigned next = reader.picture.zoom;
+    const detail_scale_t before = detail_scale(next);
+    const detail_scale_t fit = detail_scale(0);
+    detail_scale_t after = before;
+    for (unsigned i = 0; i <= EPUB_IMAGE_SCALE_COUNT; i++) {
+        detail_scale_t candidate = detail_scale(i);
+        if (compare_scale(before, fit) >= 0 && compare_scale(candidate, fit) < 0) continue;
+        if (compare_scale(candidate, before) * step <= 0) continue;
+        if (next != reader.picture.zoom && compare_scale(candidate, after) * step >= 0) continue;
+        next = i;
+        after = candidate;
+    }
+    if (next == reader.picture.zoom) return;
+
     unsigned old_w = detail_source_span(DETAIL_WIDTH, before);
     unsigned old_h = detail_source_span(DETAIL_HEIGHT, before);
     unsigned w = detail_source_span(DETAIL_WIDTH, after);
@@ -694,63 +846,77 @@ static void detail_change_zoom(int step) {
                                   ((int)old_w - (int)w) / 2);
     reader.picture.y = detail_pan(reader.picture.y, reader.picture.source_height, h,
                                   ((int)old_h - (int)h) / 2);
-    reader.picture.zoom = (unsigned)next;
+    reader.picture.zoom = next;
+    mark_dirty();
+}
+
+static void start_detail(unsigned zoom, bool automatic) {
+    page_refine_cancel();
+    const detail_scale_t scale = detail_scale(zoom);
+    const unsigned w = reader.picture.source_width, h = reader.picture.source_height;
+    const unsigned crop_w = detail_source_span(DETAIL_WIDTH, scale);
+    const unsigned crop_h = detail_source_span(DETAIL_HEIGHT, scale);
+    reader.picture.x = w > crop_w ? (w - crop_w) / 16 * 8 : 0;
+    reader.picture.y = !automatic && h > crop_h ? (h - crop_h) / 16 * 8 : 0;
+    reader.picture.zoom = zoom;
+    reader.picture.detail_notice = NULL;
+    reader.picture.detail = true;
+    reader.picture.detail_shown = false;
+    reader.picture.detail_overview = !automatic;
+    reader.picture.auto_detail = automatic;
+    if (!automatic) show_chrome();
     mark_dirty();
 }
 
 static bool detail_key(const keystroke_t *key) {
-    bool zoom = key->len == 1 && (key->text[0] == 'z' || key->text[0] == 'Z');
+    const char c = key->len == 1 ? key->text[0] : '\0';
+    const bool zoom = c == 'z' || c == 'Z';
     if (zoom && !reader.picture.detail && reader.wide && external_ready() &&
-        reader.picture.source_width) {
-        unsigned w = reader.picture.source_width, h = reader.picture.source_height;
-        reader.picture.x = w > DETAIL_WIDTH ? (w - DETAIL_WIDTH) / 16 * 8 : 0;
-        reader.picture.y = h > DETAIL_HEIGHT ? (h - DETAIL_HEIGHT) / 16 * 8 : 0;
-        reader.picture.zoom = DETAIL_NATIVE_ZOOM;
-        reader.picture.detail_notice = NULL;
-        reader.picture.detail = true;
-        reader.picture.detail_shown = false;
-        mark_dirty();
+        reader.picture.source_width && reader.picture.format != EPUB_RASTER_NONE) {
+        start_detail(DETAIL_NATIVE_ZOOM, false);
         return true;
     }
     if (!reader.picture.detail) return false;
+    if (reader.picture.auto_detail && (key->nav == KEY_BACK || key->nav == KEY_ENTER))
+        return false;
     if (zoom || key->nav == KEY_BACK || key->nav == KEY_ENTER) {
         reader.picture.detail = false;
+        reader.picture.auto_detail = false;
         detail_drop_cache();
         mark_dirty();
         ESP_LOGI(TAG, "JPEG_OVERVIEW");
         return true;
     }
-    if (key->len == 1) {
-        const char c = key->text[0];
-        if (c == '-' || c == '=' || c == '+') {
-            detail_change_zoom(c == '-' ? -1 : 1);
-            return true;
-        }
-#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
-        if (c == '?' && reader.picture.format == EPUB_RASTER_PROGRESSIVE) {
-            reader.picture.scalar_idct = !reader.picture.scalar_idct;
-            reader.picture.repeat_detail = true;
-            mark_dirty();
-            return true;
-        }
-#endif
+    if (c == '-' || c == '=' || c == '+') {
+        reader.picture.detail_overview = reader.dirty = true;
+        detail_change_zoom(c == '-' ? -1 : 1);
+        return true;
     }
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+    if (c == '?' && reader.picture.format == EPUB_RASTER_PROGRESSIVE) {
+        reader.picture.scalar_idct = !reader.picture.scalar_idct;
+        reader.picture.repeat_detail = true;
+        mark_dirty();
+        return true;
+    }
+#endif
     const detail_scale_t scale = detail_scale(reader.picture.zoom);
     const int pan = (int)detail_source_span(DETAIL_STEP, scale);
     unsigned x = reader.picture.x, y = reader.picture.y;
-    switch (key->nav) {
-        case KEY_LEFT: case KEY_RIGHT:
+    switch (c) {
+        case 'a': case 'A': case 'd': case 'D':
             x = detail_pan(x, reader.picture.source_width, detail_source_span(DETAIL_WIDTH, scale),
-                           key->nav == KEY_RIGHT ? pan : -pan);
+                           c == 'd' || c == 'D' ? pan : -pan);
             break;
-        case KEY_UP: case KEY_DOWN:
+        case 'e': case 'E': case 's': case 'S':
             y = detail_pan(y, reader.picture.source_height, detail_source_span(DETAIL_HEIGHT, scale),
-                           key->nav == KEY_DOWN ? pan : -pan);
+                           c == 's' || c == 'S' ? pan : -pan);
             break;
         default:
-            break;
+            return false;
     }
     if (x != reader.picture.x || y != reader.picture.y) {
+        if (x != reader.picture.x) reader.picture.detail_overview = true;
         reader.picture.x = x;
         reader.picture.y = y;
         mark_dirty();
@@ -759,10 +925,135 @@ static bool detail_key(const keystroke_t *key) {
 }
 #endif
 
+static const char *menu_label(reader_menu_t item) {
+    switch (item) {
+        case MENU_CHAPTER: return "Go to chapter";
+        case MENU_FONT: return "Font size";
+        case MENU_IMAGE: return "Image view";
+        case MENU_SCALE: return "Fixed scale";
+        default: return "Reading menu";
+    }
+}
+
+static unsigned menu_current(reader_menu_t item) {
+    switch (item) {
+        case MENU_CHAPTER: return reader.mark.chapter;
+        case MENU_FONT: return font_size;
+        case MENU_IMAGE: return default_image_view;
+        case MENU_SCALE: return default_image_scale;
+        default: return 0;
+    }
+}
+
+static unsigned menu_count(void) {
+    switch (reader.menu) {
+        case MENU_CHAPTER: return epub_chapter_count(reader.book);
+        case MENU_FONT: return FONT_SIZE_COUNT;
+        case MENU_IMAGE: return EPUB_IMAGE_VIEW_COUNT;
+        case MENU_SCALE: return EPUB_IMAGE_SCALE_COUNT;
+        default: return MENU_SCALE - MENU_CHAPTER + 1;
+    }
+}
+
+static void apply_menu_choice(void) {
+    const reader_menu_t item = reader.menu;
+    const unsigned choice = reader.menu_choice;
+    show_chrome();
+    reader.menu = MENU_NONE;
+    if (item == MENU_CHAPTER) {
+        present_readable((int)choice, 1, 0);
+    } else if (choice == menu_current(item)) {
+        return;
+    } else if (item == MENU_FONT) {
+        font_size = choice;
+        nvs_handle_t handle;
+        if (nvs_open("epub", NVS_READWRITE, &handle) == ESP_OK) {
+            if (nvs_set_u8(handle, "font_size", (uint8_t)choice) == ESP_OK)
+                nvs_commit(handle);
+            nvs_close(handle);
+        }
+        ESP_LOGI(TAG, "FONT_SIZE %u", font_sizes[choice]);
+        if (!reader.picture.standalone) {
+            present_chapter(reader.mark.chapter, reader.mark.offset);
+            announce_page();
+        }
+    } else {
+        if (item == MENU_IMAGE) epub_reader_set_image_view(choice);
+        else epub_reader_set_image_scale(choice);
+        shell_settings_save();
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+        if (reader.wide && reader.picture.standalone &&
+            (item == MENU_IMAGE || default_image_view == EPUB_IMAGE_FIXED_SCALE)) {
+            if (reader.picture.detail) close_detail_file();
+            reader.picture.detail = false;
+            reader.picture.auto_detail = false;
+            reader.picture.default_view_checked = false;
+            mark_dirty();
+        }
+#endif
+    }
+}
+
+static bool menu_key(const keystroke_t *key) {
+    if (key->len == 1 && key->text[0] == '\t') {
+        show_chrome();
+        reader.menu = reader.menu == MENU_NONE ? MENU_ROOT : MENU_NONE;
+        reader.menu_choice = 0;
+        return true;
+    }
+    if (reader.menu == MENU_NONE) return false;
+    const unsigned count = menu_count();
+    const unsigned choice = reader.menu_choice;
+    switch (key->nav) {
+        case KEY_BACK:
+            show_chrome();
+            if (reader.menu == MENU_ROOT) reader.menu = MENU_NONE;
+            else {
+                reader.menu_choice = reader.menu - MENU_CHAPTER;
+                reader.menu = MENU_ROOT;
+            }
+            break;
+        case KEY_ENTER:
+            if (reader.menu == MENU_ROOT) {
+                reader.menu = MENU_CHAPTER + choice;
+                reader.menu_choice = menu_current(reader.menu);
+            } else apply_menu_choice();
+            break;
+        case KEY_UP:
+            if (choice) reader.menu_choice--;
+            break;
+        case KEY_DOWN:
+            if (choice + 1 < count) reader.menu_choice++;
+            break;
+        case KEY_LEFT:
+            if (reader.menu == MENU_CHAPTER)
+                reader.menu_choice = choice > MENU_ROWS ? choice - MENU_ROWS : 0;
+            break;
+        case KEY_RIGHT:
+            if (reader.menu == MENU_CHAPTER)
+                reader.menu_choice = choice + MENU_ROWS < count ? choice + MENU_ROWS : count - 1;
+            break;
+        default:
+            return true;
+    }
+    reader.dirty = true;
+    return true;
+}
+
 bool epub_reader_key(const keystroke_t *key) {
     if (!reader.book) return library_key(key);
+    if (menu_key(key)) return true;
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
     if (detail_key(key)) return true;
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+    if (key->len == 1 && key->text[0] == '?' && reader.wide && reader.picture.standalone &&
+        (reader.picture.format == EPUB_RASTER_BASELINE ||
+         reader.picture.format == EPUB_RASTER_BASELINE_GRAY)) {
+        picture_scale_mode = (picture_scale_mode + 1) % EPUB_RESAMPLE_MODE_COUNT;
+        mark_dirty();
+        return true;
+    }
+#endif
 #endif
     unsigned chapter = reader.mark.chapter;
     switch (key->nav) {
@@ -811,6 +1102,14 @@ bool epub_reader_key(const keystroke_t *key) {
 }
 
 bool epub_reader_dirty(void) {
+    if (reader.menu == MENU_NONE && reader.chrome_until &&
+        esp_timer_get_time() >= reader.chrome_until) {
+        reader.chrome_until = 0;
+        reader.chrome_dirty = reader.dirty = true;
+    }
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+    if (page_refine_pending()) return true;
+#endif
     return reader.dirty || (!reader.book && reader.picker.dirty);
 }
 
@@ -864,12 +1163,108 @@ static void text(uint16_t *pixels, int y, int rows, int width, int x, int top,
         font_run(pixels, y, rows, width, x, top, s + start, len - start, ink);
 }
 
+static void body_text(uint16_t *pixels, int y, int rows, int width, int x, int top,
+                      const char *s, uint16_t ink) {
+    if (!font_size) {
+        text(pixels, y, rows, width, x, top, s, ink);
+        return;
+    }
+    const unsigned percent = font_sizes[font_size];
+    const int right = width - PAGE_LEFT;
+    size_t len = strlen(s);
+    for (size_t i = 0; i < len && x < right;) {
+        size_t n;
+        uint32_t cp = utf8_decode(s, len, i, &n);
+        i += n;
+        const epub_glyph_t *extra = extra_glyph(cp);
+        jpfont_bitmap_view glyph;
+        uint8_t bits[20];
+        int glyph_top = top;
+        if (extra) {
+            for (unsigned row = 0; row < 10; row++) {
+                bits[2 * row] = extra->rows[row] >> 8;
+                bits[2 * row + 1] = (uint8_t)extra->rows[row];
+            }
+            glyph = (jpfont_bitmap_view){bits, extra->advance, 10, 2, extra->advance};
+        } else if (!jpfont_bitmap(JPFONT_TEXT, cp, &glyph)) {
+            if (cp < 32 || cp > 126) cp = '?';
+            for (unsigned row = 0; row < 7; row++) bits[row] = font_rows[(cp - 32) * 7 + row] << 3;
+            glyph = (jpfont_bitmap_view){bits, 5, 7, 1, 6};
+            glyph_top += font_dimension(2);
+        }
+        int end_x = x + (int)font_dimension(glyph.width);
+        if (end_x > right) end_x = right;
+        int end_y = glyph_top + (int)font_dimension(glyph.height);
+        if (end_y > y + rows) end_y = y + rows;
+        for (int py = glyph_top > y ? glyph_top : y; py < end_y; py++) {
+            const uint8_t *src = glyph.bits + (py - glyph_top) * 100 / percent * glyph.stride;
+            uint16_t *dst = pixels + (py - y) * width;
+            for (int px = x; px < end_x; px++) {
+                unsigned col = (px - x) * 100 / percent;
+                if (src[col / 8] & (0x80u >> (col & 7))) dst[px] = ink;
+            }
+        }
+        x += font_dimension(glyph.advance);
+    }
+}
+
 static void page_status(int y, int rows, int top, uint16_t color) {
     if (top >= y + rows || top + 7 <= y) return;
     char status[38];
     snprintf(status, sizeof(status), "CH %u/%u     PAGE %u",
              (unsigned)reader.mark.chapter + 1, epub_chapter_count(reader.book), reader.page + 1);
     paint_ascii(PAGE_LEFT, top, status, color);
+}
+
+static const char *book_title(void) {
+    const char *title = epub_title(reader.book);
+    return *title ? title : reader.filename;
+}
+
+static const char *menu_value(reader_menu_t item, unsigned choice, char out[24]) {
+    switch (item) {
+        case MENU_CHAPTER: snprintf(out, 24, "Chapter %u", choice + 1); return out;
+        case MENU_FONT: snprintf(out, 24, "%u%%", font_sizes[choice]); return out;
+        case MENU_IMAGE: return epub_image_views[choice];
+        case MENU_SCALE: return epub_image_scales[choice].label;
+        default: return "";
+    }
+}
+
+static void draw_menu(uint16_t *pixels, int y, int rows, uint16_t ink, uint16_t muted, uint16_t rule) {
+    const uint16_t selected = board_rgb(222, 232, 216), accent = board_rgb(44, 97, 72);
+    text(pixels, y, rows, LCD_W, PAGE_LEFT, 4, book_title(), ink);
+    if (reader.menu == MENU_ROOT) page_status(y, rows, 20, muted);
+    else paint_ascii(PAGE_LEFT, 20, menu_label(reader.menu), muted);
+    paint_fill(PAGE_LEFT, 31, LCD_W - 2 * PAGE_LEFT, 1, rule);
+    const unsigned count = menu_count();
+    unsigned first = 0;
+    if (count > MENU_ROWS && reader.menu_choice >= MENU_ROWS / 2) {
+        first = reader.menu_choice - MENU_ROWS / 2;
+        if (first > count - MENU_ROWS) first = count - MENU_ROWS;
+    }
+    for (unsigned i = first; i < count && i < first + MENU_ROWS; i++) {
+        int top = 35 + (i - first) * 16;
+        if (i == reader.menu_choice) {
+            paint_fill(PAGE_LEFT, top, LCD_W - 2 * PAGE_LEFT, 15, selected);
+            paint_fill(PAGE_LEFT, top, 2, 15, accent);
+        }
+        char value[24];
+        if (reader.menu == MENU_ROOT) {
+            reader_menu_t item = MENU_CHAPTER + i;
+            paint_ascii(PAGE_LEFT + 7, top + 4, menu_label(item), ink);
+            if (item == MENU_CHAPTER)
+                snprintf(value, sizeof(value), "%u / %u", (unsigned)reader.mark.chapter + 1,
+                         epub_chapter_count(reader.book));
+            const char *label = item == MENU_CHAPTER ? value : menu_value(item, menu_current(item), value);
+            paint_ascii(LCD_W - PAGE_LEFT - 7 - (int)strlen(label) * 6, top + 4, label, accent);
+        } else {
+            paint_ascii(PAGE_LEFT + 7, top + 4, menu_value(reader.menu, i, value), ink);
+            if (i == menu_current(reader.menu))
+                paint_ascii(LCD_W - PAGE_LEFT - 48, top + 4, "CURRENT", accent);
+        }
+    }
+    paint_ascii(PAGE_LEFT, 121, "UP/DOWN   ENTER   ESC   TAB", muted);
 }
 
 static int picture_tile(void *context, unsigned x, unsigned y, unsigned w, unsigned h,
@@ -879,11 +1274,20 @@ static int picture_tile(void *context, unsigned x, unsigned y, unsigned w, unsig
     if (!reader.picture.pixels) {
         unsigned width = source_w, height = source_h;
         unsigned max_h = reader.wide ? PICTURE_MAX_H_WIDE : PICTURE_MAX_H_SMALL;
-        if (width > PICTURE_MAX_W) {
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+        if (reader.picture.detail && reader.picture.compact_thumbnail) max_h = 64;
+#endif
+        const unsigned fw = reader.picture.frame_width, fh = reader.picture.frame_height;
+        const bool fullpage = !reader.wide && reader.picture.standalone && fw && fh &&
+                              fw <= source_w && fh <= source_h && fw * fh <= PICTURE_MAX_W * max_h;
+        if (fullpage) {
+            width = fw;
+            height = fh;
+        } else if (width > PICTURE_MAX_W) {
             height = height * PICTURE_MAX_W / width;
             width = PICTURE_MAX_W;
         }
-        if (height > max_h) {
+        if (!fullpage && height > max_h) {
             width = width * max_h / height;
             height = max_h;
         }
@@ -909,12 +1313,10 @@ static int picture_tile(void *context, unsigned x, unsigned y, unsigned w, unsig
     return 1;
 }
 
-static void load_picture(void) {
-    if (!reader.book || !reader.picture.path[0] || reader.picture.attempted) return;
+static bool read_preview(pjpg_tile_fn tile, void *context, pjpg_info *info) {
     reader.picture.attempted = true;
-    pjpg_info info;
-    epub_result_t result = epub_preview_image(reader.book, reader.picture.path,
-                                             picture_tile, &info, &info, &reader.picture.format);
+    epub_result_t result = epub_preview_image(reader.book, reader.picture.path, tile,
+                                             context, info, &reader.picture.format);
     if (result != EPUB_OK) {
         free(reader.picture.pixels);
         reader.picture.pixels = NULL;
@@ -926,19 +1328,42 @@ static void load_picture(void) {
         sd_failure();
     } else if (result == EPUB_OK) {
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
-        reader.picture.source_width = info.width;
-        reader.picture.source_height = info.height;
+        reader.picture.source_width = info->width;
+        reader.picture.source_height = info->height;
 #endif
         const char *kind = reader.picture.format == EPUB_RASTER_PNG ? "PNG" :
                            reader.picture.format == EPUB_RASTER_SVG ? "SVG" : "JPEG";
         ESP_LOGI(TAG, "%s_PREVIEW %ux%u from %ux%u at row=%u rows=%u format=%u", kind,
-                 reader.picture.width, reader.picture.height, info.width, info.height,
+                 reader.picture.width, reader.picture.height, info->width, info->height,
                  reader.picture.row, reader.picture.rows, (unsigned)reader.picture.format);
         ESP_LOGI(TAG, "IMAGE_LAYOUT %ux%u row=%u rows=%u caption=%u standalone=%d",
                  reader.picture.frame_width, reader.picture.frame_height, reader.picture.row,
                  reader.picture.rows, reader.picture.caption_rows, reader.picture.standalone);
     }
+    return result == EPUB_OK && reader.book;
 }
+
+static void load_picture(void) {
+    if (!reader.book || !reader.picture.path[0] || reader.picture.attempted) return;
+    pjpg_info info;
+    read_preview(picture_tile, &info, &info);
+}
+
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+static void apply_default_image_view(void) {
+    if (!reader.book || !reader.wide || !reader.picture.standalone || reader.picture.detail ||
+        reader.picture.default_view_checked || default_image_view == EPUB_IMAGE_FULL_PAGE) return;
+    reader.picture.default_view_checked = true;
+    if (reader.picture.format == EPUB_RASTER_NONE) load_picture();
+    if (!reader.book || reader.picture.format == EPUB_RASTER_NONE ||
+        !reader.picture.source_width || !reader.picture.source_height) return;
+    unsigned zoom = default_image_view == EPUB_IMAGE_FIT_WIDTH ?
+                    DETAIL_WIDTH_ZOOM : default_image_scale + 1;
+    start_detail(zoom, true);
+    ESP_LOGI(TAG, "IMAGE_VIEW mode=%u scale=%u", default_image_view,
+             default_image_view == EPUB_IMAGE_FIXED_SCALE ? epub_image_scales[default_image_scale].percent : 0);
+}
+#endif
 
 static void draw_picture(uint16_t *pixels, int y, int rows, int width, int area_top,
                          int bottom, bool inline_picture, uint16_t ink) {
@@ -973,18 +1398,25 @@ static void draw_picture(uint16_t *pixels, int y, int rows, int width, int area_
 static void draw_detail_overview(uint16_t *pixels, int y, int rows, int width, int height,
                                  uint16_t ink, uint16_t muted) {
     const int top = 1, bottom = height - 13;
-    draw_picture(pixels, y, rows, width, top, bottom, false, ink);
+    if (reader.picture.pixels) draw_picture(pixels, y, rows, width, top, bottom, false, ink);
     char status[38];
-    if (reader.picture.zoom)
-        snprintf(status, sizeof(status), "%u%%  -/= ZOOM  ARROWS PAN  Z BACK",
-                 detail_percent[reader.picture.zoom]);
+    if (reader.picture.zoom == DETAIL_WIDTH_ZOOM)
+        snprintf(status, sizeof(status), "WIDTH  EASD PAN  -/= ZOOM  Z BACK");
+    else if (reader.picture.zoom)
+        snprintf(status, sizeof(status), "%u%%  EASD PAN  -/= ZOOM  Z BACK",
+                 epub_image_scales[reader.picture.zoom - 1].percent);
     else
-        snprintf(status, sizeof(status), "FIT   -/= ZOOM  Z BACK");
+        snprintf(status, sizeof(status), "FIT  EASD PAN  -/= ZOOM  Z BACK");
     paint_ascii(PAGE_LEFT, height - 9, status, muted);
-    if (!reader.picture.pixels || !reader.picture.detail_shown) return;
+    if (!reader.picture.detail_shown) return;
 
-    const unsigned pw = reader.picture.width, ph = reader.picture.height;
     const unsigned sw = reader.picture.source_width, sh = reader.picture.source_height;
+    unsigned pw = reader.picture.width, ph = reader.picture.height;
+    if (!reader.picture.pixels) {
+        pw = sw;
+        ph = sh;
+        fit_picture(&pw, &ph, width - 2 * PAGE_LEFT, bottom - top);
+    }
     const unsigned start_x = reader.picture.shown_x, start_y = reader.picture.shown_y;
     const detail_scale_t scale = detail_scale(reader.picture.shown_zoom);
     unsigned end_x = start_x + detail_source_span(DETAIL_WIDTH, scale);
@@ -993,6 +1425,12 @@ static void draw_detail_overview(uint16_t *pixels, int y, int rows, int width, i
     if (end_y > sh) end_y = sh;
     const int image_x = (width - (int)pw) / 2;
     const int image_y = top + (bottom - top - (int)ph) / 2;
+    if (!reader.picture.pixels) {
+        paint_fill(image_x, image_y, pw, 1, muted);
+        paint_fill(image_x, image_y + ph - 1, pw, 1, muted);
+        paint_fill(image_x, image_y, 1, ph, muted);
+        paint_fill(image_x + pw - 1, image_y, 1, ph, muted);
+    }
     const int x0 = image_x + (int)(start_x * pw / sw);
     const int y0 = image_y + (int)(start_y * ph / sh);
     const int x1 = image_x + (int)((end_x * pw + sw - 1) / sw);
@@ -1027,80 +1465,318 @@ static void page_strip(uint16_t *pixels, int y, int rows, int width, int height,
         paint_ascii(PAGE_LEFT, 34, "Choose a book on the Cardputer", muted);
         return;
     }
+    if (width == LCD_W && reader.menu != MENU_NONE) {
+        draw_menu(pixels, y, rows, ink, muted, rule);
+        return;
+    }
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
     if (reader.picture.detail) {
-        if (width == LCD_W) draw_detail_overview(pixels, y, rows, width, height, ink, muted);
-        return;
+        if (width != LCD_W) return;
+        if (reader.picture.detail_overview) {
+            draw_detail_overview(pixels, y, rows, width, height, ink, muted);
+            return;
+        }
     }
 #endif
+    const bool show_navigation = (width == LCD_W && reader.wide) || timed_chrome_visible();
     if (width != LCD_W && !body) {
-        paint_ascii(PAGE_LEFT, 18, "EPUB READER", ink);
-        paint_ascii(PAGE_LEFT, 34, "Reading on the Cardputer", muted);
+        if (show_navigation) {
+            paint_ascii(PAGE_LEFT, 18, "EPUB READER", ink);
+            paint_ascii(PAGE_LEFT, 34, "Reading on the Cardputer", muted);
+        }
         return;
     }
-    const char *title = epub_title(reader.book);
-    if (!*title) title = reader.filename;
     paint_clip(PAGE_LEFT, width - PAGE_LEFT);
-    text(pixels, y, rows, width, PAGE_LEFT, 2, title, muted);
-    paint_fill(PAGE_LEFT, 16, width - 2 * PAGE_LEFT, 1, rule);
+    if (show_navigation) {
+        text(pixels, y, rows, width, PAGE_LEFT, 2, book_title(), muted);
+        paint_fill(PAGE_LEFT, 16, width - 2 * PAGE_LEFT, 1, rule);
+    }
 
     if (body) {
-        int bottom = height - 13;
-        paint_fill(PAGE_LEFT, bottom, width - 2 * PAGE_LEFT, 1, rule);
-        page_status(y, rows, bottom + 4, muted);
+        if (show_navigation) {
+            int bottom = height - FOOTER_ROWS;
+            paint_fill(PAGE_LEFT, bottom, width - 2 * PAGE_LEFT, 1, rule);
+            page_status(y, rows, bottom + 4, muted);
+            const char *hint = "TAB Menu";
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
-        if (reader.wide && reader.picture.source_width)
-            paint_ascii(width - PAGE_LEFT - 48, bottom + 4, "Z Detail", muted);
+            if (reader.wide && reader.picture.source_width)
+                hint = "Z Detail  TAB Menu";
 #endif
+            paint_ascii(width - PAGE_LEFT - (int)strlen(hint) * 6, bottom + 4, hint, muted);
+        }
+        const int line_h = line_height();
         if (reader.problem != EPUB_OK)
             paint_ascii(PAGE_LEFT, PAGE_TOP + 4, message(reader.problem), ink);
         else if (!reader.lines_used)
             paint_ascii(PAGE_LEFT, PAGE_TOP + 4, message(reader.problem), ink);
         else for (unsigned line = 0; line < reader.lines_used; line++) {
-            int top = PAGE_TOP + (int)line * LINE_HEIGHT;
+            int top = PAGE_TOP + (int)line * line_h;
             if (reader.picture.rows && line == reader.picture.row) {
-                int picture_bottom = top + (int)reader.picture.rows * LINE_HEIGHT;
-                if (top < y + rows && picture_bottom > y)
+                int picture_bottom = top + (int)picture_body_height();
+                if (top < y + rows && picture_bottom > y
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+                    && !picture_band_paint
+#endif
+                    )
                     draw_picture(pixels, y, rows, width, top + PICTURE_PAD,
                                  picture_bottom - PICTURE_PAD, true, ink);
                 line += reader.picture.rows - 1;
                 continue;
             }
-            if (top >= y + rows || top + LINE_HEIGHT <= y) continue;
+            if (top >= y + rows || top + line_h <= y) continue;
             bool code = reader.code_rows & (1u << line);
+            const reader_line_layout_t *layout = &reader.line_layout[line];
             if (code) {
+                const int x = PAGE_LEFT + layout->left;
+                const int w = width - 2 * PAGE_LEFT - layout->left - layout->right;
                 int first = top > y ? top - y : 0;
-                int end = top + LINE_HEIGHT < y + rows ? top + LINE_HEIGHT - y : rows;
+                int end = top + line_h < y + rows ? top + line_h - y : rows;
                 for (int row = first; row < end; row++) {
-                    uint16_t *dst = pixels + row * width + PAGE_LEFT;
+                    uint16_t *dst = pixels + row * width + x;
                     *dst++ = code_rail;
-                    fill565(dst, width - 2 * PAGE_LEFT - 1, code_fill);
+                    fill565(dst, w - 1, code_fill);
                 }
                 if (reader.wrapped_rows & (1u << line))
-                    paint_ascii(PAGE_LEFT + 1, top + 2, ">", code_wrap);
+                    paint_ascii(x + 1, top + 2, ">", code_wrap);
             }
-            text(pixels, y, rows, width, PAGE_LEFT + (code ? CODE_LEFT : 0),
-                 top, reader.lines[line], code ? code_ink : ink);
+            body_text(pixels, y, rows, width, layout->x,
+                      top, reader.lines[line], code ? code_ink : ink);
         }
     } else {
-        page_status(y, rows, 26, ink);
         if (reader.problem != EPUB_OK) paint_ascii(PAGE_LEFT, 41, message(reader.problem), ink);
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
-        if (reader.picture.detail_notice) {
+        if (reader.picture.detail_notice)
             paint_ascii(PAGE_LEFT, 51, reader.picture.detail_notice, muted);
-        } else if (reader.picture.source_width)
+#endif
+        if (!show_navigation) return;
+        page_status(y, rows, 26, ink);
+#if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+        if (reader.picture.detail)
+            paint_ascii(PAGE_LEFT, 51, "EASD SCROLL    -/= ZOOM", muted);
+        else if (!reader.picture.detail_notice && reader.picture.source_width)
             paint_ascii(PAGE_LEFT, 51, "Z              Image detail", muted);
 #endif
-        paint_ascii(PAGE_LEFT, 65, "LEFT / RIGHT    Page", muted);
-        paint_ascii(PAGE_LEFT, 79, "UP / DOWN       Chapter", muted);
-        paint_ascii(PAGE_LEFT, 93, "ENTER           Switch display", muted);
-        paint_ascii(PAGE_LEFT, 107, "ESC             Library", muted);
+        paint_ascii(PAGE_LEFT, 65, "TAB             Reading menu", muted);
+        paint_ascii(PAGE_LEFT, 79, "LEFT / RIGHT    Page", muted);
+        paint_ascii(PAGE_LEFT, 93, "UP / DOWN       Chapter", muted);
+        paint_ascii(PAGE_LEFT, 107, "ENTER           Switch display", muted);
     }
 }
 
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
 static void external_strip(uint16_t *pixels, int y, int rows) {
     page_strip(pixels, y, rows, MSP2807_WIDTH, MSP2807_HEIGHT, reader.wide);
+}
+
+static void picture_band_strip(uint16_t *pixels, int y, int rows) {
+    external_strip(pixels, y, rows);
+    const picture_band_t *p = picture_band_paint;
+    if (!p->pixels) return;
+    for (unsigned row = y; row < (unsigned)(y + rows); row++) {
+        if (row / MSP2807_BAND_H != p->band || row < p->y || row >= p->y + p->h) continue;
+        memcpy(pixels + (row - y) * MSP2807_WIDTH + p->x,
+               p->pixels + (row % MSP2807_BAND_H) * p->w, p->w * sizeof(*pixels));
+    }
+}
+
+static bool present_picture_bands(const picture_band_t *p, uint32_t bands) {
+    picture_band_paint = p;
+    const bool ok = msp2807_present_bands(bands, picture_band_strip);
+    picture_band_paint = NULL;
+    return ok;
+}
+
+static bool picture_band_line(picture_band_t *p, unsigned row, const uint16_t *pixels) {
+    const unsigned y = p->y + row;
+    p->band = y / MSP2807_BAND_H;
+    memcpy(p->pixels + (y % MSP2807_BAND_H) * p->w, pixels, p->w * sizeof(*pixels));
+    return (y + 1) % MSP2807_BAND_H == 0 || row + 1 == p->h;
+}
+
+typedef struct {
+    picture_band_t band;
+    epub_resample_t *scale;
+    pjpg_info info;
+    bool thumbnail, failed;
+} coarse_picture_t;
+
+static bool coarse_picture_line(void *context, unsigned row, const uint16_t *pixels) {
+    picture_band_t *p = context;
+    return !picture_band_line(p, row, pixels) || present_picture_bands(p, 1u << p->band);
+}
+
+static int coarse_picture_tile(void *context, unsigned x, unsigned y, unsigned w, unsigned h,
+                               const uint8_t *rgb) {
+    coarse_picture_t *p = context;
+    if (p->thumbnail) p->thumbnail = picture_tile(&p->info, x, y, w, h, rgb);
+    if (!p->failed) {
+        if (!p->scale) {
+            p->scale = epub_resample_open(p->info.preview_width, p->info.preview_height,
+                                          p->band.w, p->band.h, h, false,
+                                          coarse_picture_line, &p->band);
+        }
+        p->failed = !p->scale || !epub_resample_tile(p->scale, x, y, w, h, rgb);
+    }
+    return !p->failed || p->thumbnail || reader.picture.pixels;
+}
+
+static struct {
+    picture_band_t band;
+    epub_t *book;
+    char path[EPUB_MEMBER_PATH_MAX];
+    unsigned sw, sh;
+    epub_raster_t format;
+    epub_resample_t *scale;
+    int64_t start;
+    atomic_bool cancel, running, ready;
+    bool first;
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+    epub_resample_mode_t mode;
+    uint32_t hash;
+#endif
+} refinement;
+
+static bool refinement_live(void *context) {
+    (void)context;
+    return !atomic_load(&refinement.cancel);
+}
+
+static bool refinement_line(void *context, unsigned row, const uint16_t *pixels) {
+    (void)context;
+    if (!refinement_live(NULL)) return false;
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+    for (unsigned x = 0; x < refinement.band.w; x++)
+        refinement.hash = (refinement.hash ^ pixels[x]) * 16777619u;
+#endif
+    if (picture_band_line(&refinement.band, row, pixels)) {
+        atomic_store(&refinement.ready, true);
+        // The UI owns this band until it finishes the SPI write.
+        while (atomic_load(&refinement.ready) && refinement_live(NULL)) vTaskDelay(1);
+    }
+    return refinement_live(NULL);
+}
+
+static int refinement_tile(void *context, unsigned x, unsigned y, unsigned w, unsigned h,
+                            const uint8_t *rgb) {
+    (void)context;
+    if (!refinement_live(NULL)) return 0;
+    if (!refinement.scale) {
+        refinement.scale = epub_resample_open(refinement.sw, refinement.sh,
+                                               refinement.band.w, refinement.band.h,
+                                               h, true, refinement_line, NULL);
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+        if (refinement.scale) epub_resample_set_mode(refinement.scale, refinement.mode);
+#endif
+    }
+    return refinement.scale && epub_resample_tile(refinement.scale, x, y, w, h, rgb);
+}
+
+static void refinement_task(void *arg) {
+    (void)arg;
+    const pjpg_crop image = {0, 0, refinement.sw, refinement.sh};
+    const epub_result_t result = epub_read_jpeg_page(
+        refinement.book, refinement.path, refinement.format, image, refinement_tile,
+        refinement_live, NULL);
+    const bool done = result == EPUB_OK && epub_resample_done(refinement.scale);
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+    const epub_resample_stats_t stats = epub_resample_stats(refinement.scale);
+    if (done)
+        ESP_LOGI(TAG, "JPEG_RESAMPLE mode=%d cycles=%lu pie=%lu hash=%08lx stack=%u",
+                 refinement.mode, (unsigned long)stats.cycles, (unsigned long)stats.pie_spans,
+                 (unsigned long)refinement.hash, (unsigned)uxTaskGetStackHighWaterMark(NULL));
+#endif
+    epub_resample_close(refinement.scale);
+    refinement.scale = NULL;
+    ESP_LOGI(TAG, "JPEG_REFINE_END done=%d canceled=%d ms=%lld",
+             done, !refinement_live(NULL), (long long)((esp_timer_get_time() - refinement.start) / 1000));
+    atomic_store(&refinement.running, false);
+    vTaskDelete(NULL);
+}
+
+static void page_refine_cancel(void) {
+    if (!refinement.band.pixels) return;
+    atomic_store(&refinement.cancel, true);
+    while (atomic_load(&refinement.running)) vTaskDelay(1);
+    atomic_store(&refinement.ready, false);
+    free(refinement.band.pixels);
+    refinement.band.pixels = NULL;
+}
+
+static bool page_refine_pending(void) {
+    return refinement.band.pixels &&
+           (atomic_load(&refinement.ready) || !atomic_load(&refinement.running));
+}
+
+static void present_refinement(void) {
+    if (atomic_load(&refinement.ready)) {
+        const bool ok = present_picture_bands(&refinement.band, 1u << refinement.band.band);
+        if (ok && !refinement.first) {
+            ESP_LOGI(TAG, "JPEG_REFINE_FIRST band=%u ms=%lld", refinement.band.band,
+                     (long long)((esp_timer_get_time() - refinement.start) / 1000));
+            refinement.first = true;
+        }
+        atomic_store(&refinement.ready, false);
+        if (!ok) {
+            page_refine_cancel();
+            mark_dirty();
+        }
+    }
+    if (!atomic_load(&refinement.running)) page_refine_cancel();
+}
+
+static bool start_page_refinement(picture_band_t band) {
+    if (reader.picture.format != EPUB_RASTER_BASELINE &&
+        reader.picture.format != EPUB_RASTER_BASELINE_GRAY) return false;
+    refinement.band = band;
+    refinement.book = reader.book;
+    strcpy(refinement.path, reader.picture.path);
+    refinement.sw = reader.picture.source_width;
+    refinement.sh = reader.picture.source_height;
+    refinement.format = reader.picture.format;
+    refinement.start = esp_timer_get_time();
+    refinement.first = false;
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+    refinement.mode = picture_scale_mode;
+    refinement.hash = 2166136261u;
+#endif
+    atomic_store(&refinement.cancel, false);
+    atomic_store(&refinement.ready, false);
+    atomic_store(&refinement.running, true);
+    if (xTaskCreatePinnedToCore(refinement_task, "epub-jpeg", 6144, NULL, 3, NULL, 0) == pdPASS)
+        return true;
+    atomic_store(&refinement.running, false);
+    refinement.band.pixels = NULL;
+    return false;
+}
+
+static bool coarse_jpeg_page(void) {
+    if (!reader.book || !reader.wide || !reader.picture.standalone || reader.picture.detail ||
+        !reader.picture.frame_width || !reader.picture.frame_height) return false;
+    const char *ext = strrchr(reader.picture.path, '.');
+    if (!ext || (strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg"))) return false;
+    page_refine_cancel();
+
+    const unsigned w = reader.picture.frame_width, h = reader.picture.frame_height;
+    const unsigned top = PAGE_TOP + reader.picture.row * line_height() + PICTURE_PAD +
+                         (picture_body_height() - 2 * PICTURE_PAD - h) / 2;
+    coarse_picture_t p = {
+        .band = {.x = (MSP2807_WIDTH - w) / 2, .y = top, .w = w, .h = h},
+        .thumbnail = !reader.picture.pixels
+    };
+    const unsigned first = top / MSP2807_BAND_H, last = (top + h - 1) / MSP2807_BAND_H;
+    const uint32_t image_bands = ((1u << (last + 1)) - 1) ^ ((1u << first) - 1);
+    const int64_t start = esp_timer_get_time();
+    if (!present_picture_bands(&p.band, MSP2807_ALL_BANDS & ~image_bands)) return false;
+    p.band.pixels = malloc(MSP2807_BAND_H * w * sizeof(*p.band.pixels));
+    if (!p.band.pixels) return false;
+    const bool read = read_preview(coarse_picture_tile, &p, &p.info);
+    const bool shown = read && !p.failed && epub_resample_done(p.scale);
+    epub_resample_close(p.scale);
+    if (shown)
+        ESP_LOGI(TAG, "JPEG_COARSE %ux%u ms=%lld", w, h,
+                 (long long)((esp_timer_get_time() - start) / 1000));
+    if (!shown || !start_page_refinement(p.band)) free(p.band.pixels);
+    return shown;
 }
 
 static epub_result_t stage_detail(void) {
@@ -1125,22 +1801,30 @@ typedef enum { DETAIL_FULL, DETAIL_COLUMNS, DETAIL_ROWS } detail_draw_t;
 
 typedef struct {
     uint16_t *pixels, *tiles;
+    epub_resample_t *resample;
     unsigned width, height, band, rows;
+    unsigned area_tiles;
     detail_scale_t scale;
     uint32_t hash;
-    int64_t last_yield;
+    int64_t last_yield, first_band_at;
     bool spi_error, io_error, edge, seed_cache;
 } detail_display_t;
 
 static detail_display_t *detail_display;
 
-static size_t detail_read(void *context, uint32_t offset, uint8_t *out, size_t count) {
-    detail_display_t *display = detail_display;
+static bool detail_decode_continue(void *context) {
+    detail_display_t *display = context;
     const int64_t now = esp_timer_get_time();
     if (now - display->last_yield > 25000) {
         vTaskDelay(1);
         display->last_yield = now;
     }
+    return true;
+}
+
+static size_t detail_read(void *context, uint32_t offset, uint8_t *out, size_t count) {
+    detail_display_t *display = detail_display;
+    detail_decode_continue(display);
     int fd = *(const int *)context;
     off_t where = lseek(fd, offset, SEEK_SET);
     ssize_t got = where == (off_t)offset ? read(fd, out, count) : -1;
@@ -1249,6 +1933,23 @@ static bool detail_finish_tiles(detail_display_t *d, unsigned right, unsigned bo
                     filled * d->width * sizeof(*d->pixels));
     }
     return bottom < d->height || !filled || detail_show_band(d, filled);
+}
+
+static bool detail_area_line(void *context, unsigned row, const uint16_t *pixels) {
+    detail_display_t *d = context;
+    unsigned filled = row % MSP2807_BAND_H + 1;
+    memcpy(d->pixels + (filled - 1) * d->width, pixels, d->width * sizeof(*pixels));
+    if (filled < MSP2807_BAND_H && row + 1 < d->height) return true;
+    if (!detail_show_band(d, filled)) return false;
+    if (d->band == 1) d->first_band_at = esp_timer_get_time();
+    return true;
+}
+
+static int detail_area_tile(void *context, unsigned x, unsigned y, unsigned w, unsigned h,
+                            const uint8_t *rgb) {
+    detail_display_t *d = context;
+    d->area_tiles++;
+    return epub_resample_tile(d->resample, x, y, w, h, rgb);
 }
 
 static int detail_tile(void *context, unsigned x, unsigned y, unsigned w, unsigned h,
@@ -1365,18 +2066,24 @@ static bool detail_cache_shift_rows(detail_display_t *d, int step) {
 
 static const char *render_detail(detail_draw_t mode, int step) {
     const int64_t start = esp_timer_get_time();
-    epub_result_t staged = stage_detail();
-    reader.problem = epub_result(reader.book);
-    if (staged == EPUB_UNSUPPORTED) return "Image too large for detail";
-    if (staged == EPUB_MEMORY) return "Not enough memory for detail";
-    if (staged != EPUB_OK) return "Image detail cache unavailable";
-    const int64_t staged_at = esp_timer_get_time();
     const unsigned view_x = mode == DETAIL_COLUMNS ?
                             reader.picture.shown_x + step : reader.picture.x;
     const unsigned zoom = reader.picture.zoom;
     const epub_raster_t format = reader.picture.format;
     const detail_scale_t scale = detail_scale(zoom);
     const bool scaled = zoom != DETAIL_NATIVE_ZOOM;
+    const bool area = scale.num < scale.den;
+    const bool direct = area && reader.picture.staging_fd < 0 &&
+                        (format == EPUB_RASTER_BASELINE || format == EPUB_RASTER_BASELINE_GRAY);
+    int64_t staged_at = start;
+    if (!direct) {
+        epub_result_t staged = stage_detail();
+        reader.problem = epub_result(reader.book);
+        if (staged == EPUB_UNSUPPORTED) return "Image too large for detail";
+        if (staged == EPUB_MEMORY) return "Not enough memory for detail";
+        if (staged != EPUB_OK) return "Image detail cache unavailable";
+        staged_at = esp_timer_get_time();
+    }
     pjpg_crop crop = {view_x, reader.picture.y,
                       detail_source_span(DETAIL_WIDTH, scale),
                       detail_source_span(DETAIL_HEIGHT, scale)};
@@ -1391,36 +2098,40 @@ static const char *render_detail(detail_draw_t mode, int step) {
         crop.width = reader.picture.source_width - crop.x;
     if (crop.height > reader.picture.source_height - crop.y)
         crop.height = reader.picture.source_height - crop.y;
-    pjpg_crop decoder_crop = crop;
-    detail_scale_t decoder_scale = scale;
-    unsigned shrink = 0;
-    if (!zoom && format == EPUB_RASTER_BASELINE) {
-        while (shrink < 3 && decoder_scale.num * 2 <= scale.den &&
-               decoder_crop.width >= 2 && decoder_crop.height >= 2) {
-            shrink++;
-            decoder_scale.num *= 2;
-            decoder_crop.width /= 2;
-            decoder_crop.height /= 2;
-        }
-    }
-    unsigned width = detail_scaled_span(decoder_crop.width, decoder_scale);
-    unsigned height = detail_scaled_span(decoder_crop.height, decoder_scale);
+    unsigned width = detail_scaled_span(crop.width, scale);
+    unsigned height = detail_scaled_span(crop.height, scale);
     if (width > DETAIL_WIDTH) width = DETAIL_WIDTH;
     if (height > DETAIL_HEIGHT) height = DETAIL_HEIGHT;
     detail_display_t display = {.width = width, .height = height, .hash = 2166136261u,
                                 .last_yield = esp_timer_get_time(), .edge = mode != DETAIL_FULL,
-                                .scale = decoder_scale};
+                                .scale = scale};
+    const unsigned tile_rows = format == EPUB_RASTER_PNG ? 1 : DETAIL_MCU_HEIGHT;
     unsigned buffer_rows = MSP2807_BAND_H;
     if (mode == DETAIL_COLUMNS) buffer_rows = height;
-    else if (mode == DETAIL_FULL) {
-        unsigned tile_rows = format == EPUB_RASTER_PNG ? 1 : DETAIL_MCU_HEIGHT;
-        if (scaled) buffer_rows += detail_scaled_span(tile_rows >> shrink, decoder_scale) - 1;
+    else if (mode == DETAIL_FULL && !area) {
+        if (scaled) buffer_rows += detail_scaled_span(tile_rows, scale) - 1;
         else if (crop.y % tile_rows) buffer_rows += tile_rows - 1;
     }
     if (buffer_rows > height) buffer_rows = height;
     if (mode == DETAIL_FULL) detail_drop_cache();
     display.pixels = malloc(width * buffer_rows * sizeof(*display.pixels));
     if (!display.pixels) return "Not enough memory for detail";
+    if (area) {
+        display.resample = epub_resample_open(crop.width, crop.height, width, height,
+                                              tile_rows, true, detail_area_line, &display);
+        if (!display.resample && reader.picture.pixels) {
+            free(reader.picture.pixels);
+            reader.picture.pixels = NULL;
+            reader.picture.attempted = false;
+            reader.picture.compact_thumbnail = true;
+            display.resample = epub_resample_open(crop.width, crop.height, width, height,
+                                                  tile_rows, true, detail_area_line, &display);
+        }
+        if (!display.resample) {
+            free(display.pixels);
+            return "Not enough memory for image filtering";
+        }
+    }
     detail_display = &display;
     pjpg_status result = PJPG_OK;
     if (format == EPUB_RASTER_PROGRESSIVE && !reader.picture.decoder) {
@@ -1441,8 +2152,16 @@ static const char *render_detail(detail_draw_t mode, int step) {
     pjpg_info info;
     unsigned blocks = 0;
     if (result == PJPG_OK) {
-        pjpg_tile_fn tile = scaled ? detail_scaled_tile : detail_tile;
-        if (format == EPUB_RASTER_PROGRESSIVE) {
+        pjpg_tile_fn tile = area ? detail_area_tile : scaled ? detail_scaled_tile : detail_tile;
+        if (direct) {
+            const epub_result_t decoded = epub_read_jpeg_page(reader.book, reader.picture.path,
+                format, crop, tile, detail_decode_continue, &display);
+            reader.problem = epub_result(reader.book);
+            result = decoded == EPUB_OK ? PJPG_OK :
+                     decoded == EPUB_MEMORY ? PJPG_ABORTED : PJPG_INVALID;
+            display.io_error = decoded == EPUB_IO;
+            blocks = display.area_tiles;
+        } else if (format == EPUB_RASTER_PROGRESSIVE) {
 #ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
             pjpg_detail_probe_reset(!reader.picture.scalar_idct);
 #endif
@@ -1467,10 +2186,11 @@ static const char *render_detail(detail_draw_t mode, int step) {
                 result = epub_gray_baseline(detail_stream_read, &offset, &crop, tile,
                                              &display, &info, &blocks);
             else
-                result = epub_baseline_reduced(detail_stream_read, &offset, &decoder_crop,
-                                                shrink, tile, &display, &info, &blocks);
+                result = epub_baseline_decode(detail_stream_read, &offset, &crop, tile,
+                                              &display, &info, &blocks);
         }
     }
+    if (result == PJPG_OK && area && !epub_resample_done(display.resample)) result = PJPG_INVALID;
     unsigned shift = 0;
     if (result == PJPG_OK) {
         if (mode == DETAIL_COLUMNS) {
@@ -1497,6 +2217,7 @@ static const char *render_detail(detail_draw_t mode, int step) {
         }
     }
     detail_display = NULL;
+    epub_resample_close(display.resample);
     free(display.tiles);
     free(display.pixels);
     if (display.spi_error) return "External display write failed";
@@ -1516,7 +2237,11 @@ static const char *render_detail(detail_draw_t mode, int step) {
              reader.picture.cache_valid);
     if (scaled)
         ESP_LOGI(TAG, "IMAGE_ZOOM %u percent source=%u,%u %ux%u lcd=%ux%u",
-                 detail_percent[zoom], crop.x, crop.y, crop.width, crop.height, width, height);
+                 zoom ? (100 * scale.num + scale.den / 2) / scale.den : 0,
+                 crop.x, crop.y, crop.width, crop.height, width, height);
+    if (area)
+        ESP_LOGI(TAG, "IMAGE_AREA direct=%u first_ms=%lld",
+                 direct, (long long)((display.first_band_at - start) / 1000));
     return NULL;
 }
 
@@ -1544,11 +2269,24 @@ static const char *render_detail_columns(int dx) {
 #endif
 
 void epub_reader_draw(void) {
-    load_picture();
 #if defined(MSP2807_HOME_DISPLAY) && defined(MSP2807_HOME_ANIMATION)
+    if (!reader.dirty && !reader.external_dirty && page_refine_pending()) {
+        present_refinement();
+        if (!board_capture_active()) return;
+    }
+    if (reader.chrome_dirty && !reader.external_dirty && reader.book && reader.wide &&
+        !reader.picture.detail && external_ready()) {
+        const bool shown = msp2807_present_rows(0, PAGE_TOP, external_strip) &&
+                           msp2807_present_rows(MSP2807_HEIGHT - FOOTER_ROWS, FOOTER_ROWS,
+                                                external_strip);
+        if (!shown) reader.external_dirty = true;
+    }
+    if (reader.external_dirty && external_ready()) apply_default_image_view();
+    const bool coarse = reader.external_dirty && external_ready() && coarse_jpeg_page();
+    if (!coarse && !reader.picture.detail) load_picture();
     if (reader.external_dirty && external_ready()) {
         bool in_detail = reader.book && reader.picture.detail;
-        bool shown = (in_detail && reader.picture.detail_shown) ||
+        bool shown = coarse || (in_detail && (reader.picture.detail_shown || reader.picture.auto_detail)) ||
                      msp2807_present_bands(MSP2807_ALL_BANDS, external_strip);
         if (shown && in_detail) {
             int dx = (int)reader.picture.x - (int)reader.picture.shown_x;
@@ -1573,7 +2311,9 @@ void epub_reader_draw(void) {
             if (reader.picture.detail_notice) {
                 ESP_LOGW(TAG, "%s", reader.picture.detail_notice);
                 reader.picture.detail = false;
+                reader.picture.auto_detail = false;
                 close_detail_file();
+                load_picture();
                 shown = msp2807_present_bands(MSP2807_ALL_BANDS, external_strip);
             }
         }
@@ -1583,8 +2323,11 @@ void epub_reader_draw(void) {
             load_picture();
         }
     }
+    if (reader.picture.detail && reader.picture.detail_overview) load_picture();
+#else
+    load_picture();
 #endif
-    reader.dirty = reader.external_dirty = false;
+    reader.chrome_dirty = reader.dirty = reader.external_dirty = false;
     if (!reader.book) {
         reader.picker.cfg.hint_rows = reader.notice ? reader.notice : "UP/DOWN  ENTER OPEN  ESC BACK";
         if (reader.notice) reader.picker.cfg.empty = reader.notice;

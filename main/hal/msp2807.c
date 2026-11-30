@@ -289,37 +289,44 @@ bool msp2807_surface_ready(void)
     return writer != NULL;
 }
 
+static esp_err_t paint_surface_rows(spi_device_handle_t panel, int y, int bottom,
+                                    msp2807_draw_strip draw)
+{
+    WORD_ALIGNED_ATTR uint16_t pixels[WIDTH * SURFACE_STRIP_ROWS];
+    esp_err_t err = begin_pixel_write(panel, y, bottom);
+    for (; y < bottom && err == ESP_OK; y += SURFACE_STRIP_ROWS) {
+        const int count = bottom - y < SURFACE_STRIP_ROWS ? bottom - y : SURFACE_STRIP_ROWS;
+        draw(pixels, y, count);
+        for (unsigned i = 0; i < WIDTH * count; i++) pixels[i] = __builtin_bswap16(pixels[i]);
+        err = send(panel, pixels, WIDTH * count * sizeof(*pixels));
+    }
+    gpio_set_level(EXT_CS, 1);
+    return err;
+}
+
 static esp_err_t paint_surface_bands(spi_device_handle_t panel, uint32_t bands,
                                      msp2807_draw_strip draw)
 {
-    WORD_ALIGNED_ATTR uint16_t pixels[WIDTH * SURFACE_STRIP_ROWS];
     esp_err_t err = ESP_OK;
     while (bands && err == ESP_OK) {
         const unsigned first = __builtin_ctz(bands);
         unsigned end = first;
         do { bands &= ~(1u << end++); } while (bands & (1u << end));
-        const int bottom = end * MSP2807_BAND_H;
-        int y = first * MSP2807_BAND_H;
-        err = begin_pixel_write(panel, y, bottom);
-        for (; y < bottom && err == ESP_OK; y += SURFACE_STRIP_ROWS) {
-            draw(pixels, y, SURFACE_STRIP_ROWS);
-            for (unsigned i = 0; i < WIDTH * SURFACE_STRIP_ROWS; ++i) {
-                pixels[i] = __builtin_bswap16(pixels[i]);
-            }
-            err = send(panel, pixels, sizeof(pixels));
-        }
-        gpio_set_level(EXT_CS, 1);
+        err = paint_surface_rows(panel, first * MSP2807_BAND_H, end * MSP2807_BAND_H, draw);
     }
     return err;
 }
 
 /* The calling UI task supplies each strip before its polling write. The
  * controller keeps the image after the caller stops presenting. */
-bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
+static bool present_surface(uint32_t bands, int y, int bottom, msp2807_draw_strip draw)
 {
     if (!writer || atomic_load(&animation_active)) return false;
-    bands &= MSP2807_ALL_BANDS;
     xSemaphoreTake(available, portMAX_DELAY);
+    if (!bands && needs_full_frame) {
+        xSemaphoreGive(available);
+        return false;
+    }
     spi_device_handle_t panel = NULL;
     esp_err_t err = needs_full_frame ? configure_pins() : ESP_OK;
     if (err == ESP_OK) err = add_panel(&panel, HOME_WRITE_HZ);
@@ -327,7 +334,9 @@ bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
     if (err == ESP_OK) {
         if (needs_full_frame) bands = MSP2807_ALL_BANDS;
         err = prepare_panel(panel);
-        if (err == ESP_OK) err = paint_surface_bands(panel, bands, draw);
+        if (err == ESP_OK)
+            err = bands ? paint_surface_bands(panel, bands, draw) :
+                          paint_surface_rows(panel, y, bottom, draw);
         spi_device_release_bus(panel);
     }
     if (panel) {
@@ -339,6 +348,18 @@ bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
     xSemaphoreGive(available);
     if (err != ESP_OK) ESP_LOGW(TAG, "External surface SPI error: %s", esp_err_to_name(err));
     return err == ESP_OK;
+}
+
+bool msp2807_present_bands(uint32_t bands, msp2807_draw_strip draw)
+{
+    bands &= MSP2807_ALL_BANDS;
+    return !bands || present_surface(bands, 0, 0, draw);
+}
+
+bool msp2807_present_rows(int y, int rows, msp2807_draw_strip draw)
+{
+    return y >= 0 && y < HEIGHT && rows > 0 && rows <= HEIGHT - y &&
+           present_surface(0, y, y + rows, draw);
 }
 
 bool msp2807_scroll_x(unsigned shift, unsigned x, unsigned y, unsigned width,

@@ -479,21 +479,22 @@ menu "Kobako VM (diagnostics)"
             (docs/kasane/shiki-spec.md sec.10, apps/shikitest/README.md).
 
     config KOBAKO_EPUB_JPEG_PIE
-        bool "Use ESP32-S3 PIE for EPUB JPEG inverse DCT"
+        bool "Use ESP32-S3 PIE for EPUB JPEG decode and resampling"
         depends on IDF_TARGET_ESP32S3
         default y
         help
             Runs the same integer inverse DCT eight pixels at a time for
             coefficients that fit the vector kernel. Wider coefficients use
-            the scalar inverse DCT. Disable for ESP32-S3 emulators without PIE.
+            the scalar inverse DCT. Also sums eight byte columns at a time
+            in area resampling. Disable for ESP32-S3 emulators without PIE.
 
     config KOBAKO_EPUB_JPEG_PIE_PROBE
-        bool "Measure EPUB JPEG inverse DCT on the device"
+        bool "Measure EPUB JPEG inverse DCT and resampling on the device"
         depends on KOBAKO_EPUB_JPEG_PIE
         default n
         help
-            Enables a scalar/PIE switch and per-crop cycle counters for the
-            reader's diagnostic build.
+            Enables diagnostic switches and cycle counters for native JPEG
+            crops and full-page area resampling.
 
     config KOBAKO_DERBY_SER_PIE
         bool "DERBY ser(): chord-end rotation and chord cull in PIE"

@@ -27,6 +27,7 @@ static int d2_overlay_sends_before_failure=-1;
 #include "board.h"
 #include "msp2807.h"
 #include "paint.h"
+#include "epub_reader.h"
 #include "motion.h"
 #include "sound.h"
 #include "nvs.h"
@@ -368,6 +369,11 @@ static const setting_t settings[]={
     // does nothing either way. APPENDED, for the same counted key presses.
     {"AUTO TIME SYNC", SETTING_CHOICES, toggles, sizeof toggles[0], 2,
      "autotime",    autotime_get,    autotime_set,   SHELL_SCREEN_NONE},
+    {"EPUB IMAGE VIEW", SETTING_CHOICES, epub_image_views, sizeof epub_image_views[0],
+     EPUB_IMAGE_VIEW_COUNT, "epub_view", epub_reader_image_view, epub_reader_set_image_view, SHELL_SCREEN_NONE},
+    {"EPUB FIXED SCALE", SETTING_CHOICES, &epub_image_scales[0].label, sizeof epub_image_scales[0],
+     EPUB_IMAGE_SCALE_COUNT, "epub_scale", epub_reader_image_scale, epub_reader_set_image_scale,
+     SHELL_SCREEN_NONE},
 };
 #define SETTING_N (sizeof(settings)/sizeof(settings[0]))
 // One value name out of a row's list, wherever that list keeps them.
