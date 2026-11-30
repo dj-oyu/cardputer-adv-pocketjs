@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-#include "pjpg_preview.h"
+#include "epub_raster.h"
 
 typedef struct epub epub_t;
 
@@ -19,17 +19,24 @@ void epub_close(epub_t *book);
 const char *epub_title(const epub_t *book);
 unsigned epub_chapter_count(const epub_t *book);
 epub_result_t epub_seek_chapter(epub_t *book, unsigned chapter);
-// Returns a Unicode scalar, EPUB_IMAGE for a local JPEG, or zero at EOF.
+// Returns a Unicode scalar, EPUB_IMAGE for a local image, or zero at EOF.
 // The optional output distinguishes literal code whitespace from prose.
 uint32_t epub_next(epub_t *book, bool *literal);
 // Valid after epub_next returns EPUB_IMAGE, until the next call.
 const char *epub_image_path(const epub_t *book);
-// Briefly reuse the chapter's ZIP stream to decode the first JPEG scan.
+// Measure intrinsic dimensions without decoding pixels or moving the text cursor.
+epub_result_t epub_image_dimensions(epub_t *book, const char *path,
+                                     unsigned *width, unsigned *height);
+bool epub_in_caption(const epub_t *book);
+// Visit the current figcaption without consuming its text. Return false to stop early.
+typedef bool (*epub_caption_fn)(void *context, uint32_t scalar);
+void epub_visit_caption(epub_t *book, uint32_t first, epub_caption_fn visit, void *context);
+// Briefly reuse the chapter's ZIP stream to decode an image preview.
 // Check epub_result() for any failure restoring the chapter on return.
-epub_result_t epub_preview_jpeg(epub_t *book, const char *path, pjpg_tile_fn tile,
-                                void *output, pjpg_info *info);
-// Copy a bounded JPEG member to a seekable staging file for the native crop.
-epub_result_t epub_stage_jpeg(epub_t *book, const char *path, int staging_fd,
+epub_result_t epub_preview_image(epub_t *book, const char *path, pjpg_tile_fn tile,
+                                 void *output, pjpg_info *info, epub_raster_t *format);
+// Copy a bounded image member to a seekable staging file for the native crop.
+epub_result_t epub_stage_image(epub_t *book, const char *path, int staging_fd,
                               uint32_t limit, uint32_t *length);
 epub_result_t epub_result(const epub_t *book);
 unsigned epub_encode(uint32_t cp, char out[4]);

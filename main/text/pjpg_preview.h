@@ -22,7 +22,7 @@ typedef enum {
 pjpg_status pjpg_dc_preview(pjpg_read_fn read, void *source,
                             pjpg_tile_fn tile, void *output, pjpg_info *info);
 
-// Native-pixel viewport for progressive grayscale and YCbCr 4:4:4 JPEG.
+// Native-pixel viewport for progressive grayscale and common YCbCr JPEG sampling.
 // Input is seekable. The callback sees crop-relative coordinates.
 typedef size_t (*pjpg_read_at_fn)(void *context, uint32_t offset, uint8_t *out, size_t size);
 typedef struct { unsigned x, y, width, height; } pjpg_crop;

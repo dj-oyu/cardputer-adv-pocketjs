@@ -1,8 +1,16 @@
-#include "pjpg_preview.h"
+#include "epub_raster.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+#include "esp_cpu.h"
+#include "pjpg_probe.h"
+#endif
 
 enum { BLOCK = 8, COEFS = 64, COMPONENTS = 3, TABLES = 4,
        MAX_SCANS = 16, MAX_HUFFMAN = 24, BUFFER_BYTES = 512, CHECKPOINTS = 24 };
@@ -40,6 +48,7 @@ typedef struct pjpg_detail {
     huffman_t huffman[MAX_HUFFMAN];
     unsigned scans, definitions, width, height, components, restart;
     uint8_t quant[TABLES][COEFS], quant_sel[COMPONENTS], ids[COMPONENTS];
+    uint8_t h[COMPONENTS], v[COMPONENTS], max_h, max_v;
     uint8_t current[2][TABLES], progression[COMPONENTS][COEFS];
     unsigned checkpoint_stride, last_checkpoint;
     scan_cursor_t *checkpoints;
@@ -50,10 +59,11 @@ static int byte(detail_t *d, input_t *in) {
         size_t want = in->end - in->offset;
         if (want > sizeof(in->bytes)) want = sizeof(in->bytes);
         if (!want) return -1;
-        if (d->read(d->source, in->offset, in->bytes, want) != want) return -1;
-        in->offset += want;
+        size_t got = d->read(d->source, in->offset, in->bytes, want);
+        if (!got || got > want) return -1;
+        in->offset += got;
         in->pos = 0;
-        in->size = want;
+        in->size = got;
     }
     return in->bytes[in->pos++];
 }
@@ -123,15 +133,21 @@ static pjpg_status detail_frame(detail_t *d, unsigned length) {
     for (int i = 0; i < count; i++) {
         int id = byte(d, &d->index), sampling = byte(d, &d->index), q = byte(d, &d->index);
         if (id < 0 || q < 0 || q >= TABLES) return PJPG_INVALID;
-        // All scans must visit blocks in the same spatial order.
-        if ((count != 1 && (id != i + 1 || sampling != 0x11)) ||
-            (count == 1 && sampling != 0x11)) return PJPG_UNSUPPORTED;
+        if (sampling < 0) return PJPG_INVALID;
+        if ((count == COMPONENTS && id != i + 1) ||
+            ((i || count == 1) && sampling != 0x11) ||
+            (sampling != 0x11 && sampling != 0x21 && sampling != 0x22 &&
+             sampling != 0x12)) return PJPG_UNSUPPORTED;
+        d->h[i] = (uint8_t)(sampling >> 4);
+        d->v[i] = (uint8_t)(sampling & 15);
         d->ids[i] = (uint8_t)id;
         d->quant_sel[i] = (uint8_t)q;
     }
     d->width = (unsigned)width;
     d->height = (unsigned)height;
     d->components = (unsigned)count;
+    d->max_h = d->h[0];
+    d->max_v = d->v[0];
     return PJPG_OK;
 }
 
@@ -271,11 +287,17 @@ static int extend(int raw, int n) {
 static bool refine(detail_t *d, scan_t *s, int16_t *coef, int delta) {
     int correction = bits(d, s, 1);
     if (correction < 0) return false;
+    if (!coef) return true;
     if (correction) *coef += *coef < 0 ? -delta : delta;
     return *coef >= -2048 && *coef <= 2047;
 }
 
-static bool ac_block(detail_t *d, scan_t *s, int16_t *block) {
+static bool nonzero(const int16_t *block, uint64_t seen, unsigned k) {
+    return block ? block[k] != 0 : (seen & (UINT64_C(1) << k)) != 0;
+}
+
+static bool ac_block(detail_t *d, scan_t *s, int16_t *block, uint64_t *presence) {
+    uint64_t seen = block ? 0 : *presence;
     unsigned k = s->ss;
     int delta = 1 << s->al;
     while (k <= s->se && !s->eob) {
@@ -296,27 +318,30 @@ static bool ac_block(detail_t *d, scan_t *s, int16_t *block) {
         }
         // A zero run skips zero coefficients only. Refinement still consumes
         // a bit for every already nonzero coefficient encountered.
-        while (k <= s->se && (block[k] || run)) {
-            if (block[k]) {
-                if (!s->ah || !refine(d, s, &block[k], delta)) return false;
+        while (k <= s->se && (nonzero(block, seen, k) || run)) {
+            if (nonzero(block, seen, k)) {
+                if (!s->ah || !refine(d, s, block ? &block[k] : NULL, delta)) return false;
             } else run--;
             k++;
         }
         if (k > s->se) return false;
-        block[k++] = (int16_t)value;
+        if (block) block[k] = (int16_t)value;
+        else if (value) seen |= UINT64_C(1) << k;
+        k++;
     }
     if (s->eob) {
         if (s->ah) {
             for (; k <= s->se; k++)
-                if (block[k] && !refine(d, s, &block[k], delta)) return false;
+                if (nonzero(block, seen, k) &&
+                    !refine(d, s, block ? &block[k] : NULL, delta)) return false;
         }
         s->eob--;
     }
+    if (!block) *presence = seen;
     return true;
 }
 
-static bool decode_block(detail_t *d, scan_t *s, unsigned index,
-                         int16_t block[COMPONENTS][COEFS]) {
+static bool restart_block(detail_t *d, scan_t *s, unsigned index) {
     if (s->restart && index && index % s->restart == 0) {
         if (s->eob || byte(d, &s->input) != 255 ||
             marker(d, &s->input) != (int)(208 + s->restart_index % 8)) return false;
@@ -324,24 +349,33 @@ static bool decode_block(detail_t *d, scan_t *s, unsigned index,
         s->restart_index++;
         memset(s->dc, 0, sizeof(s->dc));
     }
-    if (s->ss) return ac_block(d, s, block[s->component[0]]);
-    for (unsigned j = 0; j < s->count; j++) {
-        int16_t *dc = &block[s->component[j]][0];
-        if (s->ah) {
-            int b = bits(d, s, 1);
-            if (b < 0) return false;
-            *dc = (int16_t)(*dc | (b << s->al));
-        } else {
-            int n = symbol(d, s, s->table[j]);
-            if (n < 0 || n > 11) return false;
-            int raw = bits(d, s, (unsigned)n);
-            if (raw < 0) return false;
-            int pred = s->dc[j] + extend(raw, n);
-            if (pred < (-2048 >> s->al) || pred > (2047 >> s->al)) return false;
-            s->dc[j] = pred;
-            *dc = (int16_t)(pred * (1 << s->al));
-        }
+    return true;
+}
+
+static bool dc_block(detail_t *d, scan_t *s, unsigned j, int16_t *dc) {
+    if (s->ah) {
+        int b = bits(d, s, 1);
+        if (b < 0) return false;
+        if (dc) *dc = (int16_t)(*dc | (b << s->al));
+    } else {
+        int n = symbol(d, s, s->table[j]);
+        if (n < 0 || n > 11) return false;
+        int raw = bits(d, s, (unsigned)n);
+        if (raw < 0) return false;
+        int pred = s->dc[j] + extend(raw, n);
+        if (pred < (-2048 >> s->al) || pred > (2047 >> s->al)) return false;
+        s->dc[j] = pred;
+        if (dc) *dc = (int16_t)(pred * (1 << s->al));
     }
+    return true;
+}
+
+static bool decode_block(detail_t *d, scan_t *s, unsigned index,
+                         int16_t block[COMPONENTS][COEFS]) {
+    if (!restart_block(d, s, index)) return false;
+    if (s->ss) return ac_block(d, s, block[s->component[0]], NULL);
+    for (unsigned j = 0; j < s->count; j++)
+        if (!dc_block(d, s, j, block[s->component[j]])) return false;
     return true;
 }
 
@@ -351,7 +385,7 @@ static const uint8_t natural[COEFS] = {
 };
 
 // Q8 samples of cos((2*x+1)*u*pi/16)*C(u)/2, where C(0)=1/sqrt(2).
-static const int8_t basis[BLOCK][BLOCK] = {
+_Alignas(16) static const int16_t basis[BLOCK][BLOCK] = {
     {91,91,91,91,91,91,91,91}, {126,106,71,25,-25,-71,-106,-126},
     {118,49,-49,-118,-118,-49,49,118}, {106,-25,-126,-71,71,126,25,-106},
     {91,-91,-91,91,91,-91,-91,91}, {71,-126,25,106,-106,-25,126,-71},
@@ -362,13 +396,28 @@ static uint8_t clip(int32_t v) {
     return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
 }
 
-static void idct(const int16_t *coef, const uint8_t *quant, uint8_t *pixels) {
+static void color_pixel(uint8_t *p, int lum, int blue, int red) {
+    int cb = blue - 128, cr = red - 128;
+    p[0] = clip(lum + ((91881 * cr + 32768) >> 16));
+    p[1] = clip(lum + ((-22554 * cb - 46802 * cr + 32768) >> 16));
+    p[2] = clip(lum + ((116130 * cb + 32768) >> 16));
+}
+
+static void idct_scalar(const int16_t *coef, const uint8_t *quant, uint8_t *pixels) {
     int32_t src[COEFS], horizontal[COEFS];
     for (unsigned i = 0; i < COEFS; i++) src[natural[i]] = (int32_t)coef[i] * quant[i];
     for (unsigned v = 0; v < BLOCK; v++) {
+        const int32_t *row = src + v * BLOCK;
+        unsigned u = 1;
+        while (u < BLOCK && !row[u]) u++;
+        if (u == BLOCK) {
+            const int32_t dc = (row[0] * basis[0][0] + 128) >> 8;
+            for (unsigned x = 0; x < BLOCK; x++) horizontal[v * BLOCK + x] = dc;
+            continue;
+        }
         for (unsigned x = 0; x < BLOCK; x++) {
             int32_t sum = 0;
-            for (unsigned u = 0; u < BLOCK; u++) sum += src[v * BLOCK + u] * basis[u][x];
+            for (unsigned k = 0; k < BLOCK; k++) sum += row[k] * basis[k][x];
             horizontal[v * BLOCK + x] = (sum + 128) >> 8;
         }
     }
@@ -379,6 +428,118 @@ static void idct(const int16_t *coef, const uint8_t *quant, uint8_t *pixels) {
             pixels[y * BLOCK + x] = clip(128 + ((sum + 128) >> 8));
         }
     }
+}
+
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE
+// Columns of basis above. Keeping each column contiguous lets the same
+// eight-output kernel consume it through 16-bit post-increment broadcasts.
+static const int16_t basis_columns[BLOCK][BLOCK] = {
+    {91,126,118,106,91,71,49,25}, {91,106,49,-25,-91,-126,-118,-71},
+    {91,71,-49,-126,-91,25,118,106}, {91,25,-118,-71,91,106,-49,-126},
+    {91,-25,-118,71,91,-106,-49,126}, {91,-71,-49,126,-91,-25,118,-106},
+    {91,-106,49,25,-91,126,-118,71}, {91,-126,118,-106,91,-71,49,-25}
+};
+
+// vectors holds eight 16-byte-aligned groups of eight source lanes.
+// weights is eight signed scalars. QACC is seeded with the rounding bias.
+static __attribute__((noinline))
+void idct_pie_dot(const int16_t *vectors, const int16_t *weights, int16_t *out) {
+    static const int16_t rounding = 128;
+    __asm__ volatile(
+        "ee.vldbc.16 q2, %[rounding]\n"
+        "ee.mov.s16.qacc q2\n"
+        "loopgtz %[taps], 1f\n"
+        "ee.vld.128.ip q0, %[vectors], 16\n"
+        "ee.vldbc.16.ip q1, %[weights], 2\n"
+        "ee.vmulas.s16.qacc q0, q1\n"
+        "1:\n"
+        "ee.srcmb.s16.qacc q0, %[shift], 0\n"
+        "ee.vst.128.ip q0, %[out], 0\n"
+        : [vectors] "+&a"(vectors), [weights] "+&a"(weights), [out] "+&a"(out)
+        : [rounding] "a"(&rounding), [taps] "a"(BLOCK), [shift] "a"(8)
+        : "memory");
+}
+
+static bool idct_pie(const int16_t *coef, const uint8_t *quant, uint8_t *pixels) {
+    int16_t src[COEFS];
+    for (unsigned i = 0; i < COEFS; i++) {
+        int32_t value = (int32_t)coef[i] * quant[i];
+        // With abs(value) <= 8192 the horizontal result stays under
+        // 8 * 126 * 8192 / 256 = 32256 in magnitude, so there is no saturation
+        // before the second pass. Outside this bound keep the 32-bit path.
+        if (value < -8192 || value > 8192) return false;
+        src[natural[i]] = (int16_t)value;
+    }
+
+    _Alignas(16) int16_t horizontal[COEFS], row[BLOCK];
+    for (unsigned v = 0; v < BLOCK; v++) {
+        const int16_t *coefficients = src + v * BLOCK;
+        int16_t *out = horizontal + v * BLOCK;
+        unsigned u = 1;
+        while (u < BLOCK && !coefficients[u]) u++;
+        if (u == BLOCK) {
+            const int16_t dc = (coefficients[0] * basis[0][0] + 128) >> 8;
+            for (unsigned x = 0; x < BLOCK; x++) out[x] = dc;
+        } else {
+            idct_pie_dot(basis[0], coefficients, out);
+        }
+    }
+    for (unsigned y = 0; y < BLOCK; y++) {
+        idct_pie_dot(horizontal, basis_columns[y], row);
+        // Values outside the signed-16 range already clip to black or white.
+        for (unsigned x = 0; x < BLOCK; x++) pixels[y * BLOCK + x] = clip(128 + row[x]);
+    }
+    return true;
+}
+#endif
+
+typedef enum { IDCT_SCALAR, IDCT_DC_ONLY, IDCT_PIE, IDCT_WIDE } idct_path_t;
+
+static idct_path_t idct_block(const int16_t *coef, const uint8_t *quant,
+                              uint8_t *pixels, bool use_pie) {
+    unsigned i = 1;
+    while (i < COEFS && !coef[i]) i++;
+    if (i == COEFS) {
+        const int32_t dc = basis[0][0];
+        const int32_t first = (coef[0] * quant[0] * dc + 128) >> 8;
+        memset(pixels, clip(128 + ((first * dc + 128) >> 8)), COEFS);
+        return IDCT_DC_ONLY;
+    }
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE
+    if (use_pie && idct_pie(coef, quant, pixels)) return IDCT_PIE;
+#endif
+    idct_scalar(coef, quant, pixels);
+    return use_pie ? IDCT_WIDE : IDCT_SCALAR;
+}
+
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+static pjpg_detail_probe_t idct_probe;
+static bool idct_use_pie = true;
+
+void pjpg_detail_probe_reset(bool use_pie) {
+    idct_use_pie = use_pie;
+    idct_probe = (pjpg_detail_probe_t){0};
+}
+
+pjpg_detail_probe_t pjpg_detail_probe_read(void) {
+    return idct_probe;
+}
+#endif
+
+static void idct(const int16_t *coef, const uint8_t *quant, uint8_t *pixels) {
+#ifdef CONFIG_KOBAKO_EPUB_JPEG_PIE_PROBE
+    const uint32_t start = esp_cpu_get_cycle_count();
+    const idct_path_t path = idct_block(coef, quant, pixels, idct_use_pie);
+    idct_probe.cycles += esp_cpu_get_cycle_count() - start;
+    idct_probe.blocks++;
+    idct_probe.dc_only += path == IDCT_DC_ONLY;
+    idct_probe.pie += path == IDCT_PIE;
+    idct_probe.wide += path == IDCT_WIDE;
+#elif defined(CONFIG_KOBAKO_EPUB_JPEG_PIE)
+    (void)idct_block(coef, quant, pixels, true);
+#else
+    (void)idct_block(coef, quant, pixels, false);
+#endif
 }
 
 static void save_checkpoint(detail_t *d, unsigned row) {
@@ -441,18 +602,147 @@ static pjpg_status render_crop(detail_t *d, pjpg_crop crop, pjpg_tile_fn tile, v
                     unsigned k = (top - y + dy) * BLOCK + left - x + dx;
                     int lum = channels[0][k];
                     if (d->components == 1) p[0] = p[1] = p[2] = (uint8_t)lum;
-                    else {
-                        int cb = channels[1][k] - 128, cr = channels[2][k] - 128;
-                        p[0] = clip(lum + ((91881 * cr + 32768) >> 16));
-                        p[1] = clip(lum + ((-22554 * cb - 46802 * cr + 32768) >> 16));
-                        p[2] = clip(lum + ((116130 * cb + 32768) >> 16));
-                    }
+                    else color_pixel(p, lum, channels[1][k], channels[2][k]);
                 }
             }
             if (!tile(output, left - crop.x, top - crop.y, w, h, rgb)) return PJPG_ABORTED;
         }
     }
     return PJPG_OK;
+}
+
+typedef struct {
+    unsigned cols, rows, padded, first, visible;
+    uint64_t *presence;
+    int16_t *coeff;
+} chroma_strip_t;
+
+static int16_t *strip_coeff(chroma_strip_t *s, unsigned x, unsigned y) {
+    if (x < s->first || x - s->first >= s->visible) return NULL;
+    return s->coeff + (y * s->visible + x - s->first) * COEFS;
+}
+
+// Scan orders differ when luma uses multiple blocks per MCU. Keep one MCU
+// row, with full coefficients only for visible columns. Outside the crop
+// only nonzero positions are needed to consume refinement bits correctly.
+static bool chroma_scan(detail_t *d, scan_t *s, chroma_strip_t strips[COMPONENTS],
+                         unsigned row, unsigned mcu_cols, unsigned *decoded) {
+    if (s->count == 1) {
+        unsigned c = s->component[0];
+        chroma_strip_t *p = &strips[c];
+        for (unsigned dy = 0; dy < d->v[c]; dy++) {
+            unsigned y = row * d->v[c] + dy;
+            if (y >= p->rows) break;
+            for (unsigned x = 0; x < p->cols; x++) {
+                if (!restart_block(d, s, y * p->cols + x)) return false;
+                int16_t *coef = strip_coeff(p, x, dy);
+                if (s->ss) {
+                    if (!ac_block(d, s, coef, p->presence + dy * p->padded + x)) return false;
+                } else if (!dc_block(d, s, 0, coef)) return false;
+                (*decoded)++;
+            }
+        }
+        return true;
+    }
+    for (unsigned x = 0; x < mcu_cols; x++) {
+        if (!restart_block(d, s, row * mcu_cols + x)) return false;
+        for (unsigned j = 0; j < s->count; j++) {
+            unsigned c = s->component[j];
+            for (unsigned dy = 0; dy < d->v[c]; dy++)
+                for (unsigned dx = 0; dx < d->h[c]; dx++)
+                    if (!dc_block(d, s, j, strip_coeff(&strips[c], x * d->h[c] + dx, dy)))
+                        return false;
+        }
+        (*decoded)++;
+    }
+    return true;
+}
+
+static uint8_t subsample(const uint8_t *samples, unsigned hor, unsigned x, unsigned y) {
+    unsigned block = y / BLOCK * hor + x / BLOCK;
+    return samples[block * COEFS + y % BLOCK * BLOCK + x % BLOCK];
+}
+
+static bool write_chroma_mcu(detail_t *d, chroma_strip_t strips[COMPONENTS],
+                              unsigned col, unsigned row, pjpg_crop crop,
+                              pjpg_tile_fn tile, void *output) {
+    const unsigned mcu_w = BLOCK * d->max_h, mcu_h = BLOCK * d->max_v;
+    unsigned x = col * mcu_w, y = row * mcu_h;
+    unsigned left = x < crop.x ? crop.x : x, top = y < crop.y ? crop.y : y;
+    unsigned end_x = crop.x + crop.width, end_y = crop.y + crop.height;
+    unsigned w = (x + mcu_w < end_x ? x + mcu_w : end_x) - left;
+    unsigned h = (y + mcu_h < end_y ? y + mcu_h : end_y) - top;
+    uint8_t pixels[COMPONENTS][4 * COEFS], rgb[16 * 16 * 3];
+    for (unsigned c = 0; c < d->components; c++) {
+        for (unsigned dy = 0; dy < d->v[c]; dy++) {
+            for (unsigned dx = 0; dx < d->h[c]; dx++) {
+                const int16_t *coef = strip_coeff(&strips[c], col * d->h[c] + dx, dy);
+                idct(coef, d->quant[d->quant_sel[c]], pixels[c] + COEFS * (dy * d->h[c] + dx));
+            }
+        }
+    }
+    uint8_t *out = rgb;
+    for (unsigned dy = 0; dy < h; dy++) {
+        for (unsigned dx = 0; dx < w; dx++, out += 3) {
+            int value[COMPONENTS];
+            for (unsigned c = 0; c < COMPONENTS; c++)
+                value[c] = subsample(pixels[c], d->h[c],
+                                     (left - x + dx) * d->h[c] / d->max_h,
+                                     (top - y + dy) * d->v[c] / d->max_v);
+            color_pixel(out, value[0], value[1], value[2]);
+        }
+    }
+    return tile(output, left - crop.x, top - crop.y, w, h, rgb);
+}
+
+static pjpg_status render_chroma(detail_t *d, pjpg_crop crop, pjpg_tile_fn tile, void *output,
+                                unsigned *decoded) {
+    const unsigned mcu_w = BLOCK * d->max_h, mcu_h = BLOCK * d->max_v;
+    const unsigned cols = (d->width + mcu_w - 1) / mcu_w;
+    const unsigned from = crop.x / mcu_w, to = (crop.x + crop.width + mcu_w - 1) / mcu_w;
+    const unsigned bottom = (crop.y + crop.height + mcu_h - 1) / mcu_h;
+    chroma_strip_t strips[COMPONENTS] = {0};
+    pjpg_status result = PJPG_OK;
+    for (unsigned c = 0; c < COMPONENTS; c++) {
+        chroma_strip_t *p = &strips[c];
+        p->cols = (d->width * d->h[c] + mcu_w - 1) / mcu_w;
+        p->rows = (d->height * d->v[c] + mcu_h - 1) / mcu_h;
+        p->padded = cols * d->h[c];
+        p->first = from * d->h[c];
+        p->visible = (to - from) * d->h[c];
+        p->coeff = malloc(p->visible * d->v[c] * COEFS * sizeof(*p->coeff));
+        p->presence = malloc(p->padded * d->v[c] * sizeof(*p->presence));
+        if (!p->coeff || !p->presence) { result = PJPG_ABORTED; break; }
+    }
+    if (result == PJPG_OK) {
+        const unsigned first = seek_row(d, crop.y / mcu_h);
+        for (unsigned row = first; row < bottom && result == PJPG_OK; row++) {
+            save_checkpoint(d, row);
+            for (unsigned c = 0; c < COMPONENTS; c++) {
+                chroma_strip_t *p = &strips[c];
+                memset(p->coeff, 0, p->visible * d->v[c] * COEFS * sizeof(*p->coeff));
+                memset(p->presence, 0, p->padded * d->v[c] * sizeof(*p->presence));
+            }
+            for (unsigned i = 0; i < d->scans; i++) {
+                if (!chroma_scan(d, &d->scan[i], strips, row, cols, decoded)) {
+                    result = PJPG_INVALID;
+                    break;
+                }
+            }
+            if (result != PJPG_OK || row < crop.y / mcu_h) continue;
+            for (unsigned col = from; col < to; col++) {
+                if (!write_chroma_mcu(d, strips, col, row, crop, tile, output)) {
+                    result = PJPG_ABORTED;
+                    break;
+                }
+            }
+        }
+    }
+    for (unsigned c = 0; c < COMPONENTS; c++) {
+        free(strips[c].presence);
+        free(strips[c].coeff);
+    }
+    return result;
 }
 
 pjpg_status pjpg_detail_open(pjpg_detail **out, pjpg_read_at_fn read, void *source,
@@ -466,7 +756,8 @@ pjpg_status pjpg_detail_open(pjpg_detail **out, pjpg_read_at_fn read, void *sour
     memset(d->progression, 255, sizeof(d->progression));
     pjpg_status status = index_scans(d);
     if (status == PJPG_OK) {
-        unsigned rows = (d->height + BLOCK - 1) / BLOCK;
+        unsigned mcu_h = BLOCK * d->max_v;
+        unsigned rows = (d->height + mcu_h - 1) / mcu_h;
         d->checkpoint_stride = (rows + CHECKPOINTS - 1) / CHECKPOINTS;
         const unsigned count = (rows + d->checkpoint_stride - 1) / d->checkpoint_stride;
         d->checkpoints = calloc(count * d->scans, sizeof(*d->checkpoints));
@@ -496,6 +787,8 @@ pjpg_status pjpg_detail_crop(pjpg_detail *image, pjpg_crop crop, pjpg_tile_fn ti
     if (crop.height > image->height - crop.y) crop.height = image->height - crop.y;
     info->preview_width = crop.width;
     info->preview_height = crop.height;
+    if (image->max_h != 1 || image->max_v != 1)
+        return render_chroma(image, crop, tile, output, decoded);
     return render_crop(image, crop, tile, output, decoded);
 }
 
@@ -510,4 +803,138 @@ pjpg_status pjpg_native_crop(pjpg_read_at_fn read, void *source, uint32_t length
     status = pjpg_detail_crop(image, crop, tile, output, info, &decoded);
     pjpg_detail_close(image);
     return status;
+}
+
+
+typedef struct {
+    pjpg_read_fn read;
+    void *source;
+    uint32_t offset;
+} gray_input_t;
+
+static size_t gray_read_at(void *context, uint32_t offset, uint8_t *out, size_t size) {
+    gray_input_t *input = context;
+    if (offset != input->offset) return 0;
+    size_t got = input->read(input->source, out, size);
+    input->offset += got;
+    return got;
+}
+
+static pjpg_status gray_header(detail_t *d, unsigned *ac) {
+    if (word(d) != 0xffd8 || byte(d, &d->index) != 255) return PJPG_INVALID;
+    int m = marker(d, &d->index);
+    while (m > 0 && m != 217) {
+        int size = word(d);
+        if (size < 2) return PJPG_INVALID;
+        unsigned len = (unsigned)size - 2;
+        if (m == 0xc0) {
+            pjpg_status rc = detail_frame(d, len);
+            if (rc != PJPG_OK) return rc;
+            if (d->components != 1) return PJPG_UNSUPPORTED;
+        } else if (m == 0xdb) {
+            if (!quant_tables(d, len)) return PJPG_INVALID;
+        } else if (m == 0xc4) {
+            if (!huffman_tables(d, len)) return PJPG_INVALID;
+        } else if (m == 0xdd) {
+            if (len != 2) return PJPG_INVALID;
+            int interval = word(d);
+            if (interval < 0) return PJPG_INVALID;
+            d->restart = (unsigned)interval;
+        } else if (m == 0xda) {
+            if (len != 6 || d->components != 1 || byte(d, &d->index) != 1 ||
+                byte(d, &d->index) != d->ids[0]) return PJPG_INVALID;
+            int selectors = byte(d, &d->index);
+            if (selectors < 0 || (selectors >> 4) >= TABLES || (selectors & 15) >= TABLES ||
+                byte(d, &d->index) != 0 || byte(d, &d->index) != 63 ||
+                byte(d, &d->index) != 0 || !d->quant[d->quant_sel[0]][0]) return PJPG_INVALID;
+            scan_t *s = &d->scan[0];
+            s->table[0] = d->current[0][selectors >> 4];
+            *ac = d->current[1][selectors & 15];
+            if (!s->table[0] || !*ac) return PJPG_INVALID;
+            s->input = d->index;
+            s->restart = d->restart;
+            s->ss = 1;
+            s->se = 63;
+            return PJPG_OK;
+        } else {
+            if (m >= 0xc0 && m <= 0xcf) return PJPG_UNSUPPORTED;
+            for (unsigned i = 0; i < len; i++)
+                if (byte(d, &d->index) < 0) return PJPG_INVALID;
+        }
+        if (byte(d, &d->index) != 255) return PJPG_INVALID;
+        m = marker(d, &d->index);
+    }
+    return PJPG_INVALID;
+}
+
+static pjpg_status gray_pixels(detail_t *d, unsigned ac, pjpg_crop view, bool preview,
+                               pjpg_tile_fn tile, void *output, unsigned *decoded) {
+    scan_t *s = &d->scan[0];
+    unsigned right = view.x + view.width, bottom = view.y + view.height;
+    const unsigned step = preview ? 1 : BLOCK;
+    const unsigned cols = (d->width + BLOCK - 1) / BLOCK;
+    unsigned index = 0;
+    for (unsigned y = 0; y < bottom; y += step) {
+        for (unsigned col = 0; col < cols; col++) {
+            unsigned x = col * step;
+            if (y + step >= bottom && x >= right) return PJPG_OK;
+            int16_t coeff[COEFS] = {0};
+            if (!restart_block(d, s, index++) || !dc_block(d, s, 0, coeff)) return PJPG_INVALID;
+            unsigned dc = s->table[0];
+            s->table[0] = (uint8_t)ac;
+            bool success = ac_block(d, s, coeff, NULL);
+            s->table[0] = (uint8_t)dc;
+            if (!success) return PJPG_INVALID;
+            if (decoded) (*decoded)++;
+            if (preview) {
+                uint8_t gray = clip(128 + ((coeff[0] * d->quant[d->quant_sel[0]][0] + 4) >> 3));
+                const uint8_t pixel[3] = {gray, gray, gray};
+                if (!tile(output, x, y, 1, 1, pixel)) return PJPG_ABORTED;
+                continue;
+            }
+            if (x >= right || x + BLOCK <= view.x || y + BLOCK <= view.y) continue;
+            unsigned left = x < view.x ? view.x : x, top = y < view.y ? view.y : y;
+            unsigned w = (x + BLOCK < right ? x + BLOCK : right) - left;
+            unsigned h = (y + BLOCK < bottom ? y + BLOCK : bottom) - top;
+            uint8_t block[COEFS], rgb[COEFS * 3];
+            idct(coeff, d->quant[d->quant_sel[0]], block);
+            uint8_t *p = rgb;
+            for (unsigned dy = 0; dy < h; dy++)
+                for (unsigned dx = 0; dx < w; dx++, p += 3)
+                    p[0] = p[1] = p[2] = block[(top - y + dy) * BLOCK + left - x + dx];
+            if (!tile(output, left - view.x, top - view.y, w, h, rgb)) return PJPG_ABORTED;
+        }
+    }
+    return PJPG_OK;
+}
+
+pjpg_status epub_gray_baseline(pjpg_read_fn read, void *source, const pjpg_crop *crop,
+                                pjpg_tile_fn tile, void *output, pjpg_info *info,
+                                unsigned *decoded) {
+    *info = (pjpg_info){0};
+    if (decoded) *decoded = 0;
+    detail_t *d = calloc(1, sizeof(*d));
+    if (!d) return PJPG_ABORTED;
+    gray_input_t input = {.read = read, .source = source};
+    d->read = gray_read_at;
+    d->source = &input;
+    d->index.end = UINT32_MAX;
+    unsigned ac = 0;
+    pjpg_status rc = gray_header(d, &ac);
+    if (rc == PJPG_OK) {
+        unsigned w = crop ? d->width : (d->width + 7) / 8;
+        unsigned h = crop ? d->height : (d->height + 7) / 8;
+        pjpg_crop view = crop ? *crop : (pjpg_crop){0, 0, w, h};
+        if (view.x >= w || view.y >= h || !view.width || !view.height) rc = PJPG_INVALID;
+        else {
+            if (view.width > w - view.x) view.width = w - view.x;
+            if (view.height > h - view.y) view.height = h - view.y;
+            *info = (pjpg_info){.width=d->width, .height=d->height, .preview_width=view.width,
+                                .preview_height=view.height, .decoder_buffers=sizeof(*d)};
+            rc = gray_pixels(d, ac, view, !crop, tile, output, decoded);
+            info->consumed_bytes = position(&d->scan[0].input);
+        }
+    }
+    free(d);
+    return rc;
 }
