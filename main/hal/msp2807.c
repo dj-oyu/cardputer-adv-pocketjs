@@ -16,7 +16,7 @@
 #include "freertos/task.h"
 
 enum { EXT_CS = 5, EXT_RST = 3, EXT_DC = 6, EXT_BL = 4, SD_CS = 12 };
-enum { WIDTH = 320, HEIGHT = 240, INSET = 30 };
+enum { WIDTH = 320, HEIGHT = 240, INSET = 30, SCENE_HEIGHT = HEIGHT - 2 * INSET };
 enum { UPDATE_US = 50000, MEMORY_RETRY_US = 1000000 };
 enum { PANEL_INIT_HZ = 10000000, HOME_WRITE_HZ = 40000000 };
 static const char *const TAG = "msp2807";
@@ -263,7 +263,7 @@ static struct {
     spi_device_handle_t panel;
     uint32_t generation, displayed_generation;
     int full_rows;
-    bool active, full;
+    bool active, full, native, displayed_native;
     esp_err_t error;
     int64_t retry_at;
 } mirror;
@@ -273,7 +273,7 @@ bool msp2807_mirror_ready(void)
     return writer != NULL;
 }
 
-bool msp2807_mirror_begin(uint32_t generation)
+static bool begin_foreground(uint32_t generation, bool native)
 {
     if (!msp2807_mirror_ready() || esp_timer_get_time() < mirror.retry_at) return false;
 #ifdef MSP2807_HOME_ANIMATION
@@ -283,11 +283,23 @@ bool msp2807_mirror_begin(uint32_t generation)
 #endif
     xSemaphoreTake(available, portMAX_DELAY);
     mirror.generation = generation;
-    mirror.full = needs_full_frame || mirror.displayed_generation != generation;
+    mirror.full = needs_full_frame || mirror.displayed_generation != generation ||
+                  mirror.displayed_native != native;
     mirror.full_rows = 0;
     mirror.error = ESP_OK;
+    mirror.native = native;
     mirror.active = true;
     return true;
+}
+
+bool msp2807_mirror_begin(uint32_t generation)
+{
+    return begin_foreground(generation, false);
+}
+
+bool msp2807_native_scene_begin(uint32_t generation)
+{
+    return begin_foreground(generation, true);
 }
 
 bool msp2807_mirror_full(void)
@@ -316,7 +328,7 @@ void msp2807_mirror_rect(int x, int y, int cols, int rows, const uint16_t *pixel
     const bool first = mirror.panel == NULL;
     if (mirror.full) {
         // Only accept a repair after the source has supplied every full row.
-        if (x != 0 || cols != LCD_W || y != mirror.full_rows) return;
+        if (x != 0 || cols != (mirror.native ? WIDTH : LCD_W) || y != mirror.full_rows) return;
         mirror.full_rows += rows;
     }
     esp_err_t err = ESP_OK;
@@ -335,21 +347,29 @@ void msp2807_mirror_rect(int x, int y, int cols, int rows, const uint16_t *pixel
 
     // Output pixel p samples source floor(3*p/4). Use the inverse bounds
     // so adjacent dirty rectangles update exactly the same pixels as a full frame.
-    const int left = (x * 4 + 2) / 3;
-    const int right = ((x + cols) * 4 + 2) / 3;
-    const int top = (y * 4 + 2) / 3;
-    const int bottom = ((y + rows) * 4 + 2) / 3;
+    const int left = mirror.native ? x : (x * 4 + 2) / 3;
+    const int right = mirror.native ? x + cols : ((x + cols) * 4 + 2) / 3;
+    const int top = mirror.native ? y : (y * 4 + 2) / 3;
+    const int bottom = mirror.native ? y + rows : ((y + rows) * 4 + 2) / 3;
     if (err == ESP_OK) err = begin_pixel_window(mirror.panel, left, right, INSET + top, INSET + bottom);
     int scaled_row = -1;
     for (int py = top; py < bottom && err == ESP_OK; ++py) {
-        const int row = py * 3 / 4 - y;
+        const int row = (mirror.native ? py : py * 3 / 4) - y;
         if (row != scaled_row) {
             const uint16_t *src = pixels + row * stride;
             uint8_t *out = line_pixels;
-            for (int px = left; px < right; ++px) {
-                const uint16_t color = src[px * 3 / 4 - x];
-                *out++ = color >> 8;
-                *out++ = color & 255;
+            if (mirror.native) {
+                for (int i = 0; i < cols; ++i) {
+                    const uint16_t color = src[i];
+                    *out++ = color >> 8;
+                    *out++ = color & 255;
+                }
+            } else {
+                for (int px = left; px < right; ++px) {
+                    const uint16_t color = src[px * 3 / 4 - x];
+                    *out++ = color >> 8;
+                    *out++ = color & 255;
+                }
             }
             scaled_row = row;
         }
@@ -364,20 +384,23 @@ bool msp2807_mirror_end(bool accepted)
 {
     if (!mirror.active) return false;
     esp_err_t err = mirror.error;
+    const bool complete_rows = !mirror.full ||
+                               mirror.full_rows == (mirror.native ? SCENE_HEIGHT : LCD_H);
     if (mirror.panel) {
         const esp_err_t removed = spi_bus_remove_device(mirror.panel);
         if (err == ESP_OK) err = removed;
         mirror.panel = NULL;
-        if (err == ESP_OK && accepted && (!mirror.full || mirror.full_rows == LCD_H))
+        if (err == ESP_OK && accepted && complete_rows)
             err = gpio_set_level(EXT_BL, 1);
     }
     if (err != ESP_OK) {
         mirror.retry_at = esp_timer_get_time() + MEMORY_RETRY_US;
         ESP_LOGW(TAG, "Mirror SPI error: %s", esp_err_to_name(err));
     }
-    needs_full_frame = err != ESP_OK || !accepted || (mirror.full && mirror.full_rows != LCD_H);
+    needs_full_frame = err != ESP_OK || !accepted || !complete_rows;
     if (!needs_full_frame) {
         mirror.displayed_generation = mirror.generation;
+        mirror.displayed_native = mirror.native;
         mirror.retry_at = 0;
     }
     const bool completed = !needs_full_frame;

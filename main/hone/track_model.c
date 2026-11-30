@@ -16,8 +16,19 @@
 #include "ayatsuri/ayatsuri_band_worker.h"
 #endif
 
-enum { WIDTH = 240, HEIGHT = 135, ROWS = 8, BANDS = (HEIGHT + ROWS - 1) / ROWS,
+enum { WIDTH = 240, HEIGHT = 135, ROWS = 8,
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+       MAX_WIDTH = HONE_TRACK_EXTERNAL_WIDTH, MAX_HEIGHT = HONE_TRACK_EXTERNAL_HEIGHT,
+#else
+       MAX_WIDTH = WIDTH, MAX_HEIGHT = HEIGHT,
+#endif
+       BANDS = (MAX_HEIGHT + ROWS - 1) / ROWS,
        MAX_GROUPS = 256, HCA_HEADER = 144, HCA_COUNTS = 11, HCA_OFFSETS = 10, LABEL = 12, MAX_CHARACTERS = 16 };
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+static int width = WIDTH, height = HEIGHT;
+#else
+enum { width = WIDTH, height = HEIGHT };
+#endif
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 /* One character, either parsed from an HCA image or described by the
@@ -54,14 +65,14 @@ static uint32_t *masks;        /* [BANDS][words] */
 static unsigned words;
 static span extents[BANDS];
 static bool active;
-static unsigned cached_y = HEIGHT;
-/* Raster scratch (19 KB with two cores). Held on the heap only while a character is open,
+static unsigned cached_y = MAX_HEIGHT;
+/* Raster scratch is held on the heap only while a character is open,
  * so the firmware does not carry it as static DRAM when the Companion is not running. */
 typedef struct {
-    uint16_t cached_pixels[ROWS * WIDTH];
-    float local_depth[ROWS * WIDTH];
+    uint16_t cached_pixels[ROWS * MAX_WIDTH];
+    float local_depth[ROWS * MAX_WIDTH];
 #if defined(ESP_PLATFORM) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1
-    float worker_depth[ROWS * WIDTH];
+    float worker_depth[ROWS * MAX_WIDTH];
 #endif
 } scratch_t;
 static scratch_t *scratch;
@@ -301,7 +312,7 @@ static bool open_character(unsigned index)
     selected = index;
     loaded = true;
     face = 0; emote = 0; clip_index = 0;
-    cached_y = HEIGHT;
+    cached_y = MAX_HEIGHT;
     return true;
 }
 
@@ -438,18 +449,42 @@ static void select_groups(hone_track_pose pose)
     }
 }
 
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+bool ay_track_set_external_viewport(bool enabled)
+{
+    if (active) return false;
+    width = enabled ? HONE_TRACK_EXTERNAL_WIDTH : WIDTH;
+    height = enabled ? HONE_TRACK_EXTERNAL_HEIGHT : HEIGHT;
+    return true;
+}
+
+/* Resolve animation in the original Q4 space, then scale projected vertices
+ * before coverage and depth are evaluated on the larger pixel grid. */
+static int external_coordinate(int value)
+{
+    return (value * 4 + (value < 0 ? -1 : 1)) / 3;
+}
+#endif
+
 static unsigned index_frame(hone_track_pose pose)
 {
     for (unsigned i = 0; i < asset.vertices; ++i) {
         const hone_track_vertex *v = &asset.vertex[i];
-        vertices[i] = (position){coordinate(v, 0, pose), coordinate(v, 1, pose), coordinate(v, 2, pose)};
+        int x = coordinate(v, 0, pose), y = coordinate(v, 1, pose);
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+        if (width == HONE_TRACK_EXTERNAL_WIDTH) {
+            x = external_coordinate(x);
+            y = external_coordinate(y);
+        }
+#endif
+        vertices[i] = (position){x, y, coordinate(v, 2, pose)};
     }
     for (unsigned i = 1; i < asset.colors; ++i)
         colors[i] = mix_color(asset.color[(size_t)i * asset.keys + pose.first],
                               asset.color[(size_t)i * asset.keys + pose.second], pose.blend);
     for (unsigned i = 0; i < asset.preset_colors; ++i)
         colors[asset.colors + i] = asset.preset_color[(size_t)i * asset.faces + face];
-    memset(masks, 0, (size_t)BANDS * words * sizeof *masks);
+    memset(masks, 0, (size_t)((height + ROWS - 1) / ROWS) * words * sizeof *masks);
     memset(extents, 0, sizeof extents);
     select_groups(pose);
     unsigned count = 0;
@@ -458,7 +493,7 @@ static unsigned index_frame(hone_track_pose pose)
         if (!(visible_groups[t->group / 8] & (1u << (t->group % 8)))) continue;
         position a = vertices[t->vertex[0]], b = vertices[t->vertex[1]], c = vertices[t->vertex[2]];
         if (!edge(a,b,c.x,c.y)) continue;
-        span xs = bounds(a.x,b.x,c.x,WIDTH), ys = bounds(a.y,b.y,c.y,HEIGHT);
+        span xs = bounds(a.x,b.x,c.x,width), ys = bounds(a.y,b.y,c.y,height);
         if (xs.first >= xs.end || ys.first >= ys.end) continue;
         ++count;
         for (unsigned band = ys.first / ROWS; band <= (ys.end - 1) / ROWS; ++band) {
@@ -485,7 +520,7 @@ static void raster_triangle(const hone_track_triangle *t, unsigned first_y, unsi
         position swap = b; b = c; c = swap;
         area = -area;
     }
-    span xs = bounds(a.x,b.x,c.x,WIDTH), ys = bounds(a.y,b.y,c.y,HEIGHT);
+    span xs = bounds(a.x,b.x,c.x,width), ys = bounds(a.y,b.y,c.y,height);
     unsigned top = ys.first > first_y ? ys.first : first_y;
     unsigned bottom = ys.end < end_y ? ys.end : end_y;
     int x = (int)xs.first * 16, y = (int)top * 16;
@@ -499,7 +534,7 @@ static void raster_triangle(const hone_track_triangle *t, unsigned first_y, unsi
     uint16_t rgb = !cc ? t->rgb565 : colors[(cc & 0x8000) ? asset.colors + (cc & 0x7fff) : cc];
     for (unsigned row = top; row < bottom; ++row) {
         int w0 = e0, w1 = e1, w2 = e2;
-        unsigned i = (row - first_y) * WIDTH + xs.first;
+        unsigned i = (row - first_y) * width + xs.first;
         for (unsigned col = xs.first; col < xs.end; ++col, ++i) {
             if (w0 >= limit0 && w1 >= limit1 && w2 >= limit2) {
                 float z = (float)a.z + (float)w1 * z1 + (float)w2 * z2;
@@ -513,11 +548,11 @@ static void raster_triangle(const hone_track_triangle *t, unsigned first_y, unsi
 
 static void raster_band(unsigned y, float *depth, uint16_t *pixels)
 {
-    unsigned end_y = (unsigned)minimum(y + ROWS, HEIGHT), band = y / ROWS;
-    memset(pixels, 0, (end_y - y) * WIDTH * sizeof *pixels);
+    unsigned end_y = (unsigned)minimum(y + ROWS, height), band = y / ROWS;
+    memset(pixels, 0, (end_y - y) * width * sizeof *pixels);
     span xs = extents[band];
     for (unsigned row = 0; row < end_y - y; ++row)
-        for (unsigned x = xs.first; x < xs.end; ++x) depth[row * WIDTH + x] = -FLT_MAX;
+        for (unsigned x = xs.first; x < xs.end; ++x) depth[row * width + x] = -FLT_MAX;
     for (unsigned w = 0; w < words; ++w) {
         uint32_t bits = masks[(size_t)band * words + w];
         while (bits) {
@@ -542,7 +577,7 @@ static bool join_worker(void)
     int64_t start = esp_timer_get_time();
     bool ok = ay_band_worker_join(&worker);
     wait_us += (uint32_t)(esp_timer_get_time() - start);
-    cached_y = ok ? worker.band : HEIGHT;
+    cached_y = ok ? worker.band : MAX_HEIGHT;
     return ok;
 }
 #else
@@ -565,21 +600,21 @@ bool ay_live_model_prepare(unsigned pose, unsigned *packets, bool *fast, uint32_
 #endif
     active = true;
     wait_us = 0;
-    cached_y = HEIGHT;
+    cached_y = MAX_HEIGHT;
     return true;
 }
 
 bool ay_live_model_band(unsigned y, uint16_t *pixels, unsigned *left, unsigned *right)
 {
-    if (!active || y >= HEIGHT || y % ROWS || !pixels || !left || !right || left == right ||
+    if (!active || y >= (unsigned)height || y % ROWS || !pixels || !left || !right || left == right ||
         !join_worker()) return false;
     if (cached_y == y) {
-        size_t rows = (size_t)minimum(y + ROWS, HEIGHT) - y;
-        memcpy(pixels, scratch->cached_pixels, rows * WIDTH * sizeof *pixels);
+        size_t rows = (size_t)minimum(y + ROWS, height) - y;
+        memcpy(pixels, scratch->cached_pixels, rows * width * sizeof *pixels);
     } else {
 #if defined(ESP_PLATFORM) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1
-        if (!serial_raster && y % (2 * ROWS) == 0 && y + ROWS < HEIGHT &&
-            ay_band_worker_start(&worker, render_worker, NULL, y + ROWS)) cached_y = HEIGHT;
+        if (!serial_raster && y % (2 * ROWS) == 0 && y + ROWS < (unsigned)height &&
+            ay_band_worker_start(&worker, render_worker, NULL, y + ROWS)) cached_y = MAX_HEIGHT;
 #endif
         raster_band(y, scratch->local_depth, pixels);
     }
@@ -590,13 +625,13 @@ bool ay_live_model_band(unsigned y, uint16_t *pixels, unsigned *left, unsigned *
 
 bool ay_live_model_row(unsigned y, uint16_t pixels[240])
 {
-    if (!active || y >= HEIGHT || !pixels || !join_worker()) return false;
+    if (!active || y >= (unsigned)height || !pixels || !join_worker()) return false;
     unsigned top = y - y % ROWS;
     if (cached_y != top) {
         raster_band(top, scratch->local_depth, scratch->cached_pixels);
         cached_y = top;
     }
-    memcpy(pixels, &scratch->cached_pixels[(y - top) * WIDTH], WIDTH * sizeof *pixels);
+    memcpy(pixels, &scratch->cached_pixels[(y - top) * width], width * sizeof *pixels);
     return true;
 }
 

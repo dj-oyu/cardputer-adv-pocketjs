@@ -15,6 +15,8 @@ void msp2807_home_init(void);
 // with pixels pointing to the first pixel of the rectangle.
 bool msp2807_mirror_ready(void);
 bool msp2807_mirror_begin(uint32_t generation);
+// Use the same foreground transport with native 320x180 source coordinates.
+bool msp2807_native_scene_begin(uint32_t generation);
 bool msp2807_mirror_full(void);
 bool msp2807_mirror_retry_due(void);
 void msp2807_mirror_rect(int x, int y, int cols, int rows, const uint16_t *pixels, int stride);

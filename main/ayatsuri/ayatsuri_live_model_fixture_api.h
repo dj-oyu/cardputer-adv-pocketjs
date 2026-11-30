@@ -24,8 +24,9 @@
 /* A successful prepare pins one generated frame until a confirmed drain.
  * Nothing is submitted to the board here. Failed prepare acquires no new pin. */
 bool ay_live_model_prepare(unsigned pose, unsigned *packets, bool *fast, uint32_t *geometry_us);
+/* The track renderer's external viewport needs 320 pixels in the row buffer. */
 bool ay_live_model_row(unsigned y, uint16_t pixels[240]);
-/* Aligned 8-row strip (7 rows at the bottom), RGB565 and half-open model x extent. */
+/* Aligned strip of up to 8 rows, RGB565 and half-open model x extent. */
 bool ay_live_model_band(unsigned y, uint16_t *pixels, unsigned *left, unsigned *right);
 /* Select the raster policy before prepare, after the preceding frame drains. */
 void ay_live_model_serial_raster(bool serial);

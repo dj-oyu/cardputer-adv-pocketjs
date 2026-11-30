@@ -16,7 +16,7 @@
 
 ## 外部LCD
 
-`-DMSP2807_HOME_DISPLAY=ON` でビルドすると、ネイティブ版Ayatsuriの操作案内と現在の状態は内蔵LCDに、キャラクター・漫符・背景はMSP2807に表示します。標準の2D版は両方のLCDに同じ画面を表示します。MSP2807では、どちらも中央の320×180を使用します。Backでホームに戻ると、外部LCDもホーム表示に戻ります。
+`-DMSP2807_HOME_DISPLAY=ON` でビルドすると、Ayatsuriの操作案内と現在の状態は内蔵LCDに表示します。キャラクタートラック版は、MSP2807の中央の320×180に合わせてキャラクターと漫符を8行ずつ直接描画します。収録した背景は240×135から拡大します。標準の2D版は両方のLCDに同じ画面を表示します。Backでホームに戻ると、外部LCDもホーム表示に戻ります。
 
 3体入りの `sdkconfig.variant.ay_characters` と併用すると、背景7種を同梱した構成は3 MiBのアプリ領域を超えます。`-DAYATSURI_BACKGROUND_DIR=<空のディレクトリの絶対パス>` を指定すると、3体を残して背景パックを省けます。
 
@@ -148,7 +148,7 @@ cc -O1 -I main -I main/hone tools/ayatsuri/model/test_track_character.c main/hon
 
 `ay_characters` を有効にしても、Companion を開いていない間は静的 DRAM をほとんど使わない（既定の構成との差は +1,280 B。実測、`idf.py size` の DIRAM: 163,343 → 164,623）。Companion が使う作業領域は、開いている間だけヒープに取る。
 
-- 描画の作業バッファ（`local_depth`・`worker_depth`・`cached_pixels`、2コアで 19.2 KB）: `track_model.c` が、最初のキャラクターを開くときに確保し、`ay_live_model_close()` で解放する。
+- 描画の作業バッファ（`local_depth`・`worker_depth`・`cached_pixels`、2コアで内蔵LCD構成は19.2 KB、MSP2807構成は25.6 KB）: `track_model.c` が、最初のキャラクターを開くときに確保し、`ay_live_model_close()` で解放する。
 - プローブの状態（`displayed`・`exact_pixels`・`storage`・`probe`、約 14 KB）: `ayatsuri_pose_dma_probe.c` のワークスペースが、最初のフレームで確保し、`ayatsuri_pose_dma_probe_close_after_drain()` で解放する。`storage.band` は DMA の転送元なので、16 バイトに揃えた内部 RAM に置く。
 - 以前はこの約 33 KB が静的 DRAM で、`ay_characters` のファームでは他のアプリ（DERBY など）のヒープを、常に減らしていた。DERBY では `demo` チャンクのコンパイルが OOM になった。
 
