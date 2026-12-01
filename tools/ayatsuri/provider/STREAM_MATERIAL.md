@@ -1,7 +1,6 @@
 # Frame-associated material payload and graph-band experiment
 
-The default-OFF streaming actor now has a material-hook entry. Each of the frame
-owner's two snapshot slots carries an optional immutable payload pointer. After
+Each of the frame owner's two snapshot slots carries an optional immutable payload pointer. After
 successful geometry production, `ayatsuri_stream_frame_payload` stages that
 slot's payload before preflight/acquire. New production clears the pending
 payload. ACK swaps geometry and payload together; rejected completion clears the
@@ -17,13 +16,13 @@ to overwrite either arena. A promoted old payload may be reclaimed only once
 the prior READY is no longer borrowed; successful unbind/reset ends actor borrows.
 Raw native pointers and generation checks are not authentication or source hashes.
 
-`kobako_kasane_stream_actor_bind_material` copies trusted backend callbacks into
-the APP-bound registration. The backend receives the exact snapshot and payload
-selected by the frame owner, for both preflight and each absolute-y band. It must
-preflight the whole frame before first submission, fill every output pixel,
-respect disjoint scratch/input storage and propagate evaluation failures. It
-cannot execute script, mutate source/owner, submit display work or reenter.
-Existing physical completion/rollback/recovery rules are unchanged.
+The streaming actor that consumed these payloads through material hooks
+(`bind_material`) is not on main; see STREAM_DISPLAY.md. A material backend
+must receive the exact snapshot and payload selected by the frame owner, for both
+preflight and each absolute-y band, preflight the whole frame before first
+submission, fill every output pixel, respect disjoint scratch/input storage and
+propagate evaluation failures, without executing script, mutating source/owner,
+submitting display work or reentering.
 
 ## Working experimental backend
 
@@ -50,11 +49,9 @@ not draw placeholder opaque geometry underneath the same material geometry.
 `test_alpha_graph_band.py --out <new-dir> [--sanitize]` compares every pixel with
 the retained full-screen graph reference across 1/2/4/8-row calls and checks
 clipped nonlinear local-coordinate alpha, alias rejection, package binding and
-fragment/span overflow. Windows O0/O2 passed. `test_stream_display.py --sanitize`
-also links the actual kobako/Kasane actor with this backend: distinct immutable
-driver payloads, clipped graph triangles, old-material redraw after failed drain,
-successful joint promotion and wrong-binding rejection before any send. These
-are public synthetic fixtures, not a restored-model appearance result.
+fragment/span overflow. Windows O0/O2 passed. These are public synthetic
+fixtures, not a restored-model appearance result. (The actor-linked check,
+`test_stream_display.py`, was removed with the actor; see STREAM_DISPLAY.md.)
 
 The frame owner grows from 144 to 160 bytes on the tested 64-bit host (two payload
 pointers). Target size/placement remain build measurements. The graph backend

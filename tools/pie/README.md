@@ -37,7 +37,7 @@ stalls.py       … 「その並びは速いか」      データ依存ストー
 
 ```sh
 # ストール解析（関数名は C ソース内の名前）
-python tools/pie/stalls.py main/shell.c ocean_row_pie
+python tools/pie/stalls.py main/ui/shell.c ocean_row_pie
 python tools/pie/stalls.py main/scene/wave.c wave_row_pie
 
 # 実行検証（4 カーネル）
