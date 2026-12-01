@@ -1,0 +1,6 @@
+# TURNPERF at a 120 MHz flash clock (STR), for the A/B against sdkconfig.variant.turnperf
+# (the same seed in both). ESP-IDF 6.0.1 lists 120 MHz SDR as stable on the S3 with HPM on
+# (spi_flash/esp32s3/Kconfig.flash_freq); HPM is already on in the product build.
+CONFIG_KOBAKO_TURNPERF=y
+CONFIG_KOBAKO_FIXED_RANDOM_SEED=y
+CONFIG_ESPTOOLPY_FLASHFREQ_120M=y
