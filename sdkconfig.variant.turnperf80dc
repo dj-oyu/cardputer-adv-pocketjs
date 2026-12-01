@@ -1,0 +1,7 @@
+# The A arm of the flash-clock A/B against sdkconfig.variant.turnperf120: TURNPERF at the
+# product's 80 MHz, with the same DC-aware bootloader as the B arm. That bootloader resets the
+# flash's dummy-cycle setting at boot, so flashing this after the 120 MHz arm leaves the flash
+# in its default state before any image whose bootloader is not DC-aware (the LKG) goes back.
+CONFIG_KOBAKO_TURNPERF=y
+CONFIG_KOBAKO_FIXED_RANDOM_SEED=y
+CONFIG_BOOTLOADER_FLASH_DC_AWARE=y

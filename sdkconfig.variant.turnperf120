@@ -1,6 +1,13 @@
-# TURNPERF at a 120 MHz flash clock (STR), for the A/B against sdkconfig.variant.turnperf
-# (the same seed in both). ESP-IDF 6.0.1 lists 120 MHz SDR as stable on the S3 with HPM on
-# (spi_flash/esp32s3/Kconfig.flash_freq); HPM is already on in the product build.
+# TURNPERF at a 120 MHz flash clock (STR): the B arm against sdkconfig.variant.turnperf80dc
+# (same seed). ESP-IDF 6.0.1 lists 120 MHz SDR as stable on the S3 with HPM on
+# (spi_flash/esp32s3/Kconfig.flash_freq).
 CONFIG_KOBAKO_TURNPERF=y
 CONFIG_KOBAKO_FIXED_RANDOM_SEED=y
 CONFIG_ESPTOOLPY_FLASHFREQ_120M=y
+# XMC XM25QH64C (0x204017) reaches HPM by adjusting dummy cycles: HPM must be on explicitly
+# (HPM_ENA; AUTO's #warning fails -Werror), HPM-DC on, and the bootloader DC-aware (IDF
+# spi_flash_optional_feature.rst). With HPM_DC_AUTO and no DC-aware bootloader, IDF 6.0.1
+# does not compile spi_flash_hpm_enable.c.
+CONFIG_SPI_FLASH_HPM_DC_ON=y
+CONFIG_BOOTLOADER_FLASH_DC_AWARE=y
+CONFIG_SPI_FLASH_HPM_ENA=y
