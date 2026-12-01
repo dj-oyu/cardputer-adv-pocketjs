@@ -13,6 +13,19 @@ fork（dj-oyu/quickjs）の main にさらに PR が入る予定なので、gitl
 - **遅延を切った構成の不具合（未修正、fork 側）。** `JS_NewObjectFromShape` が強化の印（`js_obj_set_locked(p, false)`）を戻す行が `#ifdef QJS_LEAN_LAZY_BUILTINS` の中にあり、遅延を切ると使い回したメモリの印が残る。ホストの `tests/`（`bug1318.js` ほか）で、ふつうの `{}` が WeakMap のキー・FinalizationRegistry の対象として断られる（2026-11-23、ホストで確認。行を `#endif` の外へ出すと消える）。ROM の atom の表の生成器もこの構成で動く。
 - **CM0（cz-js）の遅延の扱い。** cz-js は ROM の組み込みを使わず、`Object.prototype` の外れのたびに `js_lazy_touch` が表を走査する（CM0 の PMU で `toJSON` の探索の 13.5%）。案: `lazy_eligible` で `Object.prototype` を外す（S3 の既定には効かない）、またはビルドオプション化（21 か所の `#ifdef` を `#if` に直し、両方の構成を CI で回すことが前提）。ROM の組み込み無しの構成がホストの検査で回っているかも確かめる。
 
+## エンジン高速化の範囲（2026-12-01）
+
+ここで追うのは **エンジン（fork の `quickjs.c` と VM）の中の変更**だけ。次の二つは範囲の外に置き、それぞれの backlog で追う:
+
+- **ビルドオプション・プラットフォーム・ドライバ層**（flash のクロック、ブートローダー、タスクの配置、LCD の送信）→ [perf/backlog.md](../perf/backlog.md) の「エンジンの外」。
+- **アプリの JS の書き方**（DERBY の HUD・並べ替えなど）→ [apps/backlog.md](../apps/backlog.md) の「DERBY のターン」。
+
+範囲の中の候補（2026-12-01 のホスト計測の調査、callgrind、x86 `-m32`。実機は未測定）:
+
+- **小さい配列の `Array.prototype.sort`**（`js_array_sort`）を二分挿入ソートにする。長さ 8 の比較の回数が整列済みで 14 → 7、乱順で約 23 → 17、C から呼ぶ比較関数は 1 回ホスト約 1,000〜1,100 命令。DERBY の 1 ターンの並べ替えは 2 回、BIG WAVE も 2 回。
+- **`build_arg_list_buf` の TypedArray の速い経路**。`Math.max.apply` が `Int32Array` でホスト 3.0k 命令、ふつうの配列で 1.7k。
+- **確保しない JS の関数呼び出し**（ekuma の知見）。JS→JS の 1 回がホスト約 480 命令。呼び出しの値段そのものは VM の作業で、アプリの書き方では減らない。
+
 ## L2（移動しない VM スタックと中断・再開）
 
 出典: `docs/vm/vm-L2-design.md`。状態は 2026-09-23 時点。
