@@ -25,7 +25,8 @@ import numpy as np
 
 WIDTH, HEIGHT = 240, 135
 MAGIC = b"HCA1"
-VERSION = 2
+VERSION = 3
+DELTA_ALIGNMENT = 32
 LABEL_BYTES = 12
 
 CLOUD = {
@@ -40,9 +41,9 @@ CLOUD = {
     "key_step": 4,
     # name, source blend relative to the main one (None = same file), frame range, period
     # name, other blend (None = the main one), unused, period ms, frames per key
-    "clips": [("idle", None, None, 42, 8),
-              ("pop", "../pop-chain-01/cloud-pop-chain.blend", None, 42, 4)],
-    "period_ms": 42,
+    "clips": [("idle", None, None, 33, 8),
+              ("pop", "../pop-chain-01/cloud-pop-chain.blend", None, 33, 4)],
+    "period_ms": 33,
     "light": (-.40, .55, .75),
 }
 
@@ -965,7 +966,9 @@ def export(config, output, sheet=True):
     vert_bytes = b"".join(struct.pack("<3h3H", *base_key[v].tolist(), *channels[v].tolist()) for v in range(total))
     tri_bytes = b"".join(struct.pack("<3HHBxH", *map(int, tris[i]), color_ref[i][0], int(group[i]), color_ref[i][1])
                          for i in range(len(tris)))
-    delta_bytes = b"".join(struct.pack(f"<{keys}b", *seq) for _, seq in pool)
+    delta_stride = (len(pool) + DELTA_ALIGNMENT - 1) & ~(DELTA_ALIGNMENT - 1)
+    delta_bytes = b"".join(struct.pack(f"<{len(pool)}b", *column).ljust(delta_stride, b"\0")
+                           for column in zip(*(seq for _, seq in pool)))
     scale_bytes = struct.pack(f"<{len(pool)}H", *(s for s, _ in pool))
     color_bytes = b"".join(struct.pack(f"<{keys}H", *seq) for seq in color_pool)
     group_bytes = b"".join(struct.pack("<HH", m, e) for (m, e), _ in sorted(groups.items(), key=lambda kv: kv[1]))
@@ -978,8 +981,9 @@ def export(config, output, sheet=True):
               label_bytes, preset_bytes]
     header_size = 144
     offsets, cursor = [], header_size
-    for t in tables:
-        cursor = (cursor + 3) & ~3
+    for index, t in enumerate(tables):
+        alignment = DELTA_ALIGNMENT if index == 2 else 4
+        cursor = (cursor + alignment - 1) & ~(alignment - 1)
         offsets.append(cursor)
         cursor += len(t)
     source_sha = hashlib.sha256(source_path.read_bytes()).digest()

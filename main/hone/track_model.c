@@ -16,8 +16,21 @@
 #include "ayatsuri/ayatsuri_band_worker.h"
 #endif
 
-enum { WIDTH = 240, HEIGHT = 135, ROWS = 8, BANDS = (HEIGHT + ROWS - 1) / ROWS,
-       MAX_GROUPS = 256, HCA_HEADER = 144, HCA_COUNTS = 11, HCA_OFFSETS = 10, LABEL = 12, MAX_CHARACTERS = 16 };
+enum { WIDTH = 240, HEIGHT = 135, ROWS = 8,
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+       MAX_WIDTH = HONE_TRACK_EXTERNAL_WIDTH, MAX_HEIGHT = HONE_TRACK_EXTERNAL_HEIGHT,
+#else
+       MAX_WIDTH = WIDTH, MAX_HEIGHT = HEIGHT,
+#endif
+       BANDS = (MAX_HEIGHT + ROWS - 1) / ROWS,
+       MAX_GROUPS = 256, HCA_HEADER = 144, HCA_COUNTS = 11, HCA_OFFSETS = 10,
+       HCA_CHANNEL_MAJOR = 2, HCA_KEY_MAJOR = 3, DELTA_ALIGNMENT = 32,
+       LABEL = 12, MAX_CHARACTERS = 16 };
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+static int width = WIDTH, height = HEIGHT;
+#else
+enum { width = WIDTH, height = HEIGHT };
+#endif
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 /* One character, either parsed from an HCA image or described by the
@@ -27,7 +40,8 @@ typedef struct {
     uint16_t vertices, triangles, keys, channels, groups, colors, poses, faces, emotes, clips, preset_colors;
     const hone_track_vertex *vertex;
     const hone_track_triangle *triangle;
-    const int8_t *delta;          /* [channels][keys] */
+    const int8_t *delta;
+    unsigned delta_stride;       /* [keys][delta_stride], or zero for [channels][keys] */
     const uint16_t *scale;        /* [channels] */
     const uint16_t *color;        /* [colors][keys] */
     const uint16_t *preset_color; /* HCA: [preset_colors][faces], chosen by the face */
@@ -51,17 +65,19 @@ static uint8_t visible_groups[MAX_GROUPS / 8];
 static position *vertices;
 static uint16_t *colors;
 static uint32_t *masks;        /* [BANDS][words] */
+static int8_t *delta_cache;     /* Two keys, allocated only for the selected character. */
+static unsigned delta_keys[2];
 static unsigned words;
 static span extents[BANDS];
 static bool active;
-static unsigned cached_y = HEIGHT;
-/* Raster scratch (19 KB with two cores). Held on the heap only while a character is open,
+static unsigned cached_y = MAX_HEIGHT;
+/* Raster scratch is held on the heap only while a character is open,
  * so the firmware does not carry it as static DRAM when the Companion is not running. */
 typedef struct {
-    uint16_t cached_pixels[ROWS * WIDTH];
-    float local_depth[ROWS * WIDTH];
+    uint16_t cached_pixels[ROWS * MAX_WIDTH];
+    float local_depth[ROWS * MAX_WIDTH];
 #if defined(ESP_PLATFORM) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1
-    float worker_depth[ROWS * WIDTH];
+    float worker_depth[ROWS * MAX_WIDTH];
 #endif
 } scratch_t;
 static scratch_t *scratch;
@@ -97,7 +113,9 @@ static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static const char *hca_parse(const uint8_t *data, size_t size, track_asset *out)
 {
     if (!data || size < HCA_HEADER) return "short header";
-    if (memcmp(data, "HCA1", 4) || rd16(data + 4) != 2) return "bad magic or version";
+    const unsigned version = rd16(data + 4);
+    if (memcmp(data, "HCA1", 4) || (version != HCA_CHANNEL_MAJOR && version != HCA_KEY_MAJOR))
+        return "bad magic or version";
     if ((uintptr_t)data & 3u) return "image is not word aligned";
     uint32_t n[HCA_COUNTS], off[HCA_OFFSETS];
     for (unsigned i = 0; i < HCA_COUNTS; ++i) n[i] = rd32(data + 8 + 4 * i);
@@ -108,8 +126,11 @@ static const char *hca_parse(const uint8_t *data, size_t size, track_asset *out)
         !n[6] || n[6] > UINT16_MAX || !n[7] || n[7] > COUNT(out->clip) || !n[8] || n[8] > 32 || n[9] > 32 ||
         n[10] > 0x7fff)
         return "count out of range";
+    const unsigned delta_stride = version == HCA_KEY_MAJOR ?
+                                      (n[3] + DELTA_ALIGNMENT - 1) & ~(DELTA_ALIGNMENT - 1u) : 0;
+    if (delta_stride && off[2] % DELTA_ALIGNMENT) return "delta table is not aligned";
     uint64_t need[HCA_OFFSETS] = {(uint64_t)n[0] * sizeof(hone_track_vertex), (uint64_t)n[1] * sizeof(hone_track_triangle),
-                        (uint64_t)n[3] * n[2], (uint64_t)n[3] * 2, (uint64_t)n[5] * n[2] * 2,
+                        (uint64_t)(delta_stride ? delta_stride : n[3]) * n[2], (uint64_t)n[3] * 2, (uint64_t)n[5] * n[2] * 2,
                         (uint64_t)n[4] * 4, (uint64_t)n[6] * sizeof(hone_track_pose), (uint64_t)n[7] * 24,
                         (uint64_t)(n[8] + n[9]) * LABEL, (uint64_t)n[10] * n[8] * 2};
     for (unsigned i = 0; i < HCA_OFFSETS; ++i) {
@@ -123,6 +144,7 @@ static const char *hca_parse(const uint8_t *data, size_t size, track_asset *out)
     out->vertex = (const hone_track_vertex *)(data + off[0]);
     out->triangle = (const hone_track_triangle *)(data + off[1]);
     out->delta = (const int8_t *)(data + off[2]);
+    out->delta_stride = delta_stride;
     out->scale = (const uint16_t *)(data + off[3]);
     out->color = (const uint16_t *)(data + off[4]);
     out->group_mask = (const uint16_t *)(data + off[5]);
@@ -172,10 +194,23 @@ static bool fox_present(void)
 #endif
 }
 
-static int endpoint_of(const track_asset *a, const hone_track_vertex *v, unsigned axis, unsigned key)
+static const int8_t *delta_column(const track_asset *a, unsigned key)
 {
-    unsigned channel = v->channel[axis];
-    return v->base[axis] + (channel ? a->scale[channel] * (int)a->delta[(size_t)channel * a->keys + key] : 0);
+    return a->delta_stride ? a->delta + (size_t)key * a->delta_stride : NULL;
+}
+
+static int endpoint_of(const track_asset *a, const hone_track_vertex *v, unsigned axis,
+                       unsigned key, const int8_t *column)
+{
+    const unsigned channel = v->channel[axis];
+    if (!channel) return v->base[axis];
+    const int delta = column ? column[channel] : a->delta[(size_t)channel * a->keys + key];
+    return v->base[axis] + a->scale[channel] * delta;
+}
+
+static bool valid_coordinate(unsigned axis, int value)
+{
+    return axis < 2 ? value >= -4096 && value <= 8191 : value >= INT16_MIN && value <= INT16_MAX;
 }
 
 static const char *valid_asset(const track_asset *a)
@@ -194,10 +229,20 @@ static const char *valid_asset(const track_asset *a)
         const hone_track_vertex *v = &a->vertex[i];
         for (unsigned axis = 0; axis < 3; ++axis) {
             if (v->channel[axis] >= a->channels) return "channel out of range";
-            for (unsigned key = 0; key < (v->channel[axis] ? a->keys : 1u); ++key) {
-                int value = endpoint_of(a, v, axis, key);
-                if (axis < 2 ? (value < -4096 || value > 8191) : (value < INT16_MIN || value > INT16_MAX))
+            if (a->delta_stride) continue;
+            for (unsigned key = 0; key < (v->channel[axis] ? a->keys : 1u); ++key)
+                if (!valid_coordinate(axis, endpoint_of(a, v, axis, key, NULL)))
                     return "coordinate outside the admitted range";
+        }
+    }
+    if (a->delta_stride) {
+        for (unsigned key = 0; key < a->keys; ++key) {
+            const int8_t *column = delta_column(a, key);
+            for (unsigned i = 0; i < a->vertices; ++i) {
+                const hone_track_vertex *v = &a->vertex[i];
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    if (!valid_coordinate(axis, endpoint_of(a, v, axis, key, column)))
+                        return "coordinate outside the admitted range";
             }
         }
     }
@@ -208,9 +253,16 @@ static const char *valid_asset(const track_asset *a)
 
 static bool pinned(void) { return active; }
 
+static void release_delta_cache(void)
+{
+    drop(delta_cache);
+    delta_cache = NULL;
+}
+
 static void release_buffers(void)
 {
     drop(vertices); drop(colors); drop(masks);
+    release_delta_cache();
     vertices = NULL; colors = NULL; masks = NULL;
     loaded = false;
 }
@@ -280,6 +332,8 @@ static bool open_character(unsigned index)
         }
         validated[index] = true;
     }
+    /* Make room for the mandatory buffers of the next character. */
+    release_delta_cache();
     unsigned word_count = (next.triangles + 31u) / 32u;
     position *v = grab((size_t)next.vertices * sizeof *v);
     uint16_t *c = grab(((size_t)next.colors + next.preset_colors) * sizeof *c);
@@ -298,10 +352,13 @@ static bool open_character(unsigned index)
     release_buffers();
     asset = next;
     vertices = v; colors = c; masks = m; words = word_count;
+    /* If the heap is tight, use the same contiguous columns directly in flash. */
+    if (asset.delta_stride) delta_cache = grab(2u * asset.channels);
+    delta_keys[0] = delta_keys[1] = UINT_MAX;
     selected = index;
     loaded = true;
     face = 0; emote = 0; clip_index = 0;
-    cached_y = HEIGHT;
+    cached_y = MAX_HEIGHT;
     return true;
 }
 
@@ -383,11 +440,22 @@ static int mix(int a, int b, unsigned blend)
     return a + (delta + (delta >= 0 ? 127 : -127)) / 255;
 }
 
-static int coordinate(const hone_track_vertex *v, unsigned axis, hone_track_pose pose)
+static const int8_t *cache_delta_column(unsigned key, unsigned slot, const int8_t *column)
 {
-    int a = endpoint_of(&asset, v, axis, pose.first);
+    int8_t *data = delta_cache + slot * asset.channels;
+    if (delta_keys[slot] != key) {
+        memcpy(data, column, asset.channels);
+        delta_keys[slot] = key;
+    }
+    return data;
+}
+
+static int coordinate(const hone_track_vertex *v, unsigned axis, hone_track_pose pose,
+                      const int8_t *first, const int8_t *second)
+{
+    int a = endpoint_of(&asset, v, axis, pose.first, first);
     if (!v->channel[axis] || !pose.blend || pose.first == pose.second) return a;
-    return mix(a, endpoint_of(&asset, v, axis, pose.second), pose.blend);
+    return mix(a, endpoint_of(&asset, v, axis, pose.second, second), pose.blend);
 }
 
 static uint16_t mix_color(uint16_t a, uint16_t b, unsigned blend)
@@ -438,18 +506,52 @@ static void select_groups(hone_track_pose pose)
     }
 }
 
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+bool ay_track_set_external_viewport(bool enabled)
+{
+    if (active) return false;
+    width = enabled ? HONE_TRACK_EXTERNAL_WIDTH : WIDTH;
+    height = enabled ? HONE_TRACK_EXTERNAL_HEIGHT : HEIGHT;
+    return true;
+}
+
+/* Resolve animation in the original Q4 space, then scale projected vertices
+ * before coverage and depth are evaluated on the larger pixel grid. */
+static int external_coordinate(int value)
+{
+    return (value * 4 + (value < 0 ? -1 : 1)) / 3;
+}
+#endif
+
 static unsigned index_frame(hone_track_pose pose)
 {
+    const int8_t *first = delta_column(&asset, pose.first);
+    const int8_t *second = delta_column(&asset, pose.second);
+    if (delta_cache) {
+        const bool interpolate = pose.blend && pose.first != pose.second;
+        /* Preserve whichever endpoint the previous frame already loaded. */
+        const unsigned slot = delta_keys[1] == pose.first ||
+                              (interpolate && delta_keys[0] == pose.second) ? 1 : 0;
+        first = cache_delta_column(pose.first, slot, first);
+        if (interpolate) second = cache_delta_column(pose.second, 1 - slot, second);
+    }
     for (unsigned i = 0; i < asset.vertices; ++i) {
         const hone_track_vertex *v = &asset.vertex[i];
-        vertices[i] = (position){coordinate(v, 0, pose), coordinate(v, 1, pose), coordinate(v, 2, pose)};
+        int x = coordinate(v, 0, pose, first, second), y = coordinate(v, 1, pose, first, second);
+#ifdef HONE_TRACK_EXTERNAL_VIEWPORT
+        if (width == HONE_TRACK_EXTERNAL_WIDTH) {
+            x = external_coordinate(x);
+            y = external_coordinate(y);
+        }
+#endif
+        vertices[i] = (position){x, y, coordinate(v, 2, pose, first, second)};
     }
     for (unsigned i = 1; i < asset.colors; ++i)
         colors[i] = mix_color(asset.color[(size_t)i * asset.keys + pose.first],
                               asset.color[(size_t)i * asset.keys + pose.second], pose.blend);
     for (unsigned i = 0; i < asset.preset_colors; ++i)
         colors[asset.colors + i] = asset.preset_color[(size_t)i * asset.faces + face];
-    memset(masks, 0, (size_t)BANDS * words * sizeof *masks);
+    memset(masks, 0, (size_t)((height + ROWS - 1) / ROWS) * words * sizeof *masks);
     memset(extents, 0, sizeof extents);
     select_groups(pose);
     unsigned count = 0;
@@ -458,7 +560,7 @@ static unsigned index_frame(hone_track_pose pose)
         if (!(visible_groups[t->group / 8] & (1u << (t->group % 8)))) continue;
         position a = vertices[t->vertex[0]], b = vertices[t->vertex[1]], c = vertices[t->vertex[2]];
         if (!edge(a,b,c.x,c.y)) continue;
-        span xs = bounds(a.x,b.x,c.x,WIDTH), ys = bounds(a.y,b.y,c.y,HEIGHT);
+        span xs = bounds(a.x,b.x,c.x,width), ys = bounds(a.y,b.y,c.y,height);
         if (xs.first >= xs.end || ys.first >= ys.end) continue;
         ++count;
         for (unsigned band = ys.first / ROWS; band <= (ys.end - 1) / ROWS; ++band) {
@@ -485,7 +587,7 @@ static void raster_triangle(const hone_track_triangle *t, unsigned first_y, unsi
         position swap = b; b = c; c = swap;
         area = -area;
     }
-    span xs = bounds(a.x,b.x,c.x,WIDTH), ys = bounds(a.y,b.y,c.y,HEIGHT);
+    span xs = bounds(a.x,b.x,c.x,width), ys = bounds(a.y,b.y,c.y,height);
     unsigned top = ys.first > first_y ? ys.first : first_y;
     unsigned bottom = ys.end < end_y ? ys.end : end_y;
     int x = (int)xs.first * 16, y = (int)top * 16;
@@ -499,7 +601,7 @@ static void raster_triangle(const hone_track_triangle *t, unsigned first_y, unsi
     uint16_t rgb = !cc ? t->rgb565 : colors[(cc & 0x8000) ? asset.colors + (cc & 0x7fff) : cc];
     for (unsigned row = top; row < bottom; ++row) {
         int w0 = e0, w1 = e1, w2 = e2;
-        unsigned i = (row - first_y) * WIDTH + xs.first;
+        unsigned i = (row - first_y) * width + xs.first;
         for (unsigned col = xs.first; col < xs.end; ++col, ++i) {
             if (w0 >= limit0 && w1 >= limit1 && w2 >= limit2) {
                 float z = (float)a.z + (float)w1 * z1 + (float)w2 * z2;
@@ -513,11 +615,11 @@ static void raster_triangle(const hone_track_triangle *t, unsigned first_y, unsi
 
 static void raster_band(unsigned y, float *depth, uint16_t *pixels)
 {
-    unsigned end_y = (unsigned)minimum(y + ROWS, HEIGHT), band = y / ROWS;
-    memset(pixels, 0, (end_y - y) * WIDTH * sizeof *pixels);
+    unsigned end_y = (unsigned)minimum(y + ROWS, height), band = y / ROWS;
+    memset(pixels, 0, (end_y - y) * width * sizeof *pixels);
     span xs = extents[band];
     for (unsigned row = 0; row < end_y - y; ++row)
-        for (unsigned x = xs.first; x < xs.end; ++x) depth[row * WIDTH + x] = -FLT_MAX;
+        for (unsigned x = xs.first; x < xs.end; ++x) depth[row * width + x] = -FLT_MAX;
     for (unsigned w = 0; w < words; ++w) {
         uint32_t bits = masks[(size_t)band * words + w];
         while (bits) {
@@ -542,7 +644,7 @@ static bool join_worker(void)
     int64_t start = esp_timer_get_time();
     bool ok = ay_band_worker_join(&worker);
     wait_us += (uint32_t)(esp_timer_get_time() - start);
-    cached_y = ok ? worker.band : HEIGHT;
+    cached_y = ok ? worker.band : MAX_HEIGHT;
     return ok;
 }
 #else
@@ -565,21 +667,21 @@ bool ay_live_model_prepare(unsigned pose, unsigned *packets, bool *fast, uint32_
 #endif
     active = true;
     wait_us = 0;
-    cached_y = HEIGHT;
+    cached_y = MAX_HEIGHT;
     return true;
 }
 
 bool ay_live_model_band(unsigned y, uint16_t *pixels, unsigned *left, unsigned *right)
 {
-    if (!active || y >= HEIGHT || y % ROWS || !pixels || !left || !right || left == right ||
+    if (!active || y >= (unsigned)height || y % ROWS || !pixels || !left || !right || left == right ||
         !join_worker()) return false;
     if (cached_y == y) {
-        size_t rows = (size_t)minimum(y + ROWS, HEIGHT) - y;
-        memcpy(pixels, scratch->cached_pixels, rows * WIDTH * sizeof *pixels);
+        size_t rows = (size_t)minimum(y + ROWS, height) - y;
+        memcpy(pixels, scratch->cached_pixels, rows * width * sizeof *pixels);
     } else {
 #if defined(ESP_PLATFORM) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1
-        if (!serial_raster && y % (2 * ROWS) == 0 && y + ROWS < HEIGHT &&
-            ay_band_worker_start(&worker, render_worker, NULL, y + ROWS)) cached_y = HEIGHT;
+        if (!serial_raster && y % (2 * ROWS) == 0 && y + ROWS < (unsigned)height &&
+            ay_band_worker_start(&worker, render_worker, NULL, y + ROWS)) cached_y = MAX_HEIGHT;
 #endif
         raster_band(y, scratch->local_depth, pixels);
     }
@@ -590,13 +692,13 @@ bool ay_live_model_band(unsigned y, uint16_t *pixels, unsigned *left, unsigned *
 
 bool ay_live_model_row(unsigned y, uint16_t pixels[240])
 {
-    if (!active || y >= HEIGHT || !pixels || !join_worker()) return false;
+    if (!active || y >= (unsigned)height || !pixels || !join_worker()) return false;
     unsigned top = y - y % ROWS;
     if (cached_y != top) {
         raster_band(top, scratch->local_depth, scratch->cached_pixels);
         cached_y = top;
     }
-    memcpy(pixels, &scratch->cached_pixels[(y - top) * WIDTH], WIDTH * sizeof *pixels);
+    memcpy(pixels, &scratch->cached_pixels[(y - top) * width], width * sizeof *pixels);
     return true;
 }
 

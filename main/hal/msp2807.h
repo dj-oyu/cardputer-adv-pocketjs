@@ -11,6 +11,16 @@ typedef enum {
 
 #ifdef MSP2807_HOME_DISPLAY
 void msp2807_home_init(void);
+// Scope a 240x135 foreground frame. Source rectangles use native RGB565,
+// with pixels pointing to the first pixel of the rectangle.
+bool msp2807_mirror_ready(void);
+bool msp2807_mirror_begin(uint32_t generation);
+// Use the same foreground transport with native 320x180 source coordinates.
+bool msp2807_native_scene_begin(uint32_t generation);
+bool msp2807_mirror_full(void);
+bool msp2807_mirror_retry_due(void);
+void msp2807_mirror_rect(int x, int y, int cols, int rows, const uint16_t *pixels, int stride);
+bool msp2807_mirror_end(bool accepted);
 #ifdef MSP2807_HOME_ANIMATION
 void msp2807_home_resume(msp2807_scene scene, int tilt_x);
 enum { MSP2807_WIDTH = 320, MSP2807_HEIGHT = 240, MSP2807_BAND_H = 16,
@@ -46,6 +56,16 @@ void msp2807_probe_live(bool partial);
 #endif
 #else
 static inline void msp2807_home_init(void) {}
+static inline bool msp2807_mirror_ready(void) { return false; }
+static inline bool msp2807_mirror_begin(uint32_t generation) { (void)generation; return false; }
+static inline bool msp2807_mirror_full(void) { return false; }
+static inline bool msp2807_mirror_retry_due(void) { return false; }
+static inline void msp2807_mirror_rect(int x, int y, int cols, int rows,
+                                      const uint16_t *pixels, int stride)
+{
+    (void)x; (void)y; (void)cols; (void)rows; (void)pixels; (void)stride;
+}
+static inline bool msp2807_mirror_end(bool accepted) { (void)accepted; return false; }
 static inline bool msp2807_home_begin(int64_t now_us) { (void)now_us; return false; }
 static inline void msp2807_home_copy(int y, int rows, const uint16_t *pixels)
 {

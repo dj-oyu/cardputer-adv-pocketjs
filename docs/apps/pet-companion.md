@@ -14,6 +14,12 @@
 
 端末のSound設定がOFFなら、通知状態は表示されますが音は鳴りません。通知は8件までキューに入り、タイマーは4件までです。期限切れの通知やタイマーは再起動後には復元しません。育成状態・目覚まし時刻・使用量の基準値はNVSに保存します。
 
+## 外部LCD
+
+`-DMSP2807_HOME_DISPLAY=ON` でビルドすると、Ayatsuriの操作案内と現在の状態は内蔵LCDに表示します。キャラクタートラック版は、MSP2807の中央の320×180に合わせてキャラクターと漫符を8行ずつ直接描画します。収録した背景は240×135から拡大します。標準の2D版は両方のLCDに同じ画面を表示します。Backでホームに戻ると、外部LCDもホーム表示に戻ります。
+
+3体入りの `sdkconfig.variant.ay_characters` と併用すると、背景7種を同梱した構成は3 MiBのアプリ領域を超えます。`-DAYATSURI_BACKGROUND_DIR=<空のディレクトリの絶対パス>` を指定すると、3体を残して背景パックを省けます。
+
 ## PC側アダプター
 
 `tools/pet_companion.py` はアカウント認証を端末へ渡さないPC側の読み取りアダプターです。USBには検証済みの小さなバイナリスナップショットだけを送り、プロンプト、応答本文、APIキー、メールアドレスは保存も送信もしません。
@@ -110,7 +116,7 @@ brokerのモデル入りソースには、生成した `hone_track_asset.h` と 
 | M | 次のモーション（クリップ） |
 | Space／Enter | 再生に戻る／ベンチマーク |
 
-左上の4行に、キャラクターとクリップ、表情、漫符、状態を出す。右側は漫符の置き場なので空けてある。ベンチマーク中は漫符を外し、終わると表情と漫符を元に戻す。
+内蔵LCDにキャラクターとクリップ、表情、漫符、状態を出す。内蔵LCDだけで使う場合は、キャラクターと同じ画面の左上4行に表示する。ベンチマーク中は漫符を外し、終わると表情と漫符を元に戻す。
 
 `.hca` は [`export_character_track.py`](../../tools/ayatsuri/asset/export_character_track.py) が Blender の評価済みメッシュから作る。`pip install bpy`（Blender 5.1 でも 4.3 製の `.blend` が開ける）か `blender -b` で動く。
 
@@ -142,7 +148,7 @@ cc -O1 -I main -I main/hone tools/ayatsuri/model/test_track_character.c main/hon
 
 `ay_characters` を有効にしても、Companion を開いていない間は静的 DRAM をほとんど使わない（既定の構成との差は +1,280 B。実測、`idf.py size` の DIRAM: 163,343 → 164,623）。Companion が使う作業領域は、開いている間だけヒープに取る。
 
-- 描画の作業バッファ（`local_depth`・`worker_depth`・`cached_pixels`、2コアで 19.2 KB）: `track_model.c` が、最初のキャラクターを開くときに確保し、`ay_live_model_close()` で解放する。
+- 描画の作業バッファ（`local_depth`・`worker_depth`・`cached_pixels`、2コアで内蔵LCD構成は19.2 KB、MSP2807構成は25.6 KB）: `track_model.c` が、最初のキャラクターを開くときに確保し、`ay_live_model_close()` で解放する。
 - プローブの状態（`displayed`・`exact_pixels`・`storage`・`probe`、約 14 KB）: `ayatsuri_pose_dma_probe.c` のワークスペースが、最初のフレームで確保し、`ayatsuri_pose_dma_probe_close_after_drain()` で解放する。`storage.band` は DMA の転送元なので、16 バイトに揃えた内部 RAM に置く。
 - 以前はこの約 33 KB が静的 DRAM で、`ay_characters` のファームでは他のアプリ（DERBY など）のヒープを、常に減らしていた。DERBY では `demo` チャンクのコンパイルが OOM になった。
 

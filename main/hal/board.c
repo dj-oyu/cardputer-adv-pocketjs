@@ -1,5 +1,6 @@
 #include "derby_detail.h"
 #include "board.h"
+#include "msp2807.h"
 #include "keyboard_probe.h"
 #include "motion.h"
 #include "sound.h"
@@ -794,6 +795,9 @@ esp_err_t board_present(int y, int rows, uint16_t *pixels) {
     // panel, rather than by whichever screen happens to be up: an app can
     // paint the corner it occupies, but not after this.
     if (board_host_overlays) kobako_capture_overlay(pixels,y,rows);
+#ifdef MSP2807_HOME_DISPLAY
+    msp2807_mirror_rect(0,y,LCD_W,rows,pixels,LCD_W);
+#endif
     if(capture) {
         static char line[LCD_W*4+1];
         const char *hex="0123456789abcdef";
@@ -1003,6 +1007,9 @@ static esp_err_t present_rect(int x, int y, int cols, int rows, uint16_t *pixels
         pet_hub_overlay(pixels,y,rows);
         kobako_capture_overlay(pixels,y,rows);
     }
+#ifdef MSP2807_HOME_DISPLAY
+    msp2807_mirror_rect(x,y,cols,rows,pixels+(packed?0:x),packed?cols:LCD_W);
+#endif
     // No capture arm: board_capture dumps whole rows and the columns outside
     // the window hold the previous band, so a caller that is capturing must not
     // narrow. board_capture_active() is how it finds that out.
