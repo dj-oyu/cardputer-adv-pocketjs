@@ -554,6 +554,18 @@ JSValue pocket_ayatsuri_model_from_static(JSContext *ctx,const uint8_t *data,siz
 }
 static JSValue js_ayatsuri_model_open(JSContext *ctx,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;const char *op="ayatsuri.modelOpen";
+#ifdef ESP_PLATFORM
+    if(argc==1&&JS_IsString(argv[0])){
+        size_t length=0,bytes=0;
+        const uint8_t *data=NULL;
+        const char *path=JS_ToCStringLen(ctx,&length,argv[0]);
+        if(!path)return JS_EXCEPTION;
+        const char *error=pocket_fs_asset_view(path,length,&data,&bytes);
+        JS_FreeCString(ctx,path);
+        if(error)return fail(ctx,op,error,"expected an existing assets:/ model");
+        return pocket_ayatsuri_model_from_static(ctx,data,bytes);
+    }
+#endif
     /* JS_IsArrayBuffer excludes SharedArrayBuffer in quickjs-ng. Snapshot
      * before validation; subsequent detachment/mutation cannot affect Model. */
     if(argc!=1||!JS_IsArrayBuffer(argv[0]))return invalid(ctx,op,"expected non-shared ArrayBuffer");

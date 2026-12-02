@@ -17,7 +17,7 @@ f='UP/DOWN 5 MIN  ENTER SET/OFF';i='L/R PAGE  ESC HOME';
 }else if(t.g===3){var r=p.timer('companion.timer');l[0]=r===null?'TIMER READY':'COUNTING DOWN';
 l[1]=r===null?t.m+' MINUTES':Math.ceil(r)+' SECONDS';l[2]='WORKS FROM HOME';l[3]='SNOOZE: 5 MIN';
 f='UP/DOWN MIN  ENTER START/STOP';i='L/R PAGE  ESC HOME';
-}else{l[0]='INTERACTIVE MODEL';l[1]='VIEW / LIGHT / POSE';f='ENTER OPEN';i='L/R PAGE  ESC HOME';
+}else{l[0]='CARDPUTER ADV';l[1]='M5STACK CAD MODEL';f='ENTER OPEN';i='L/R PAGE  ESC HOME';
 }
 return{h:h,l:l,f:t.x||f,i:i};
 }
@@ -34,8 +34,7 @@ function openSample(){
   }
   try{
     pocket.app.load('ayatsuri-sample');
-    pocket.app.load('ayatsuri-model');
-    sample=openCompanionSample(shiki,companionModelBytes);
+    sample=openCompanionSample(shiki);
   }catch(error){failSample('3D MODEL ERROR',error);return;}
   try{if(!mesh)mesh=shiki.resource({maxSegments:1,spare:0});}
   catch(error){failSample('3D DRAW ERROR',error);}
@@ -49,8 +48,8 @@ function paintSample(deltaMs){
     var status=sample.frame(sampleStatus?deltaMs:0);
     if(status!==sampleStatus){
       var first=!sampleStatus;
-      v.set({sample:1,mesh:mesh,head:'AYATSURI 3D  '+status,
-        foot:'ARROWS VIEW  L LIGHT  J POSE',hint:'SPACE PLAY  R RESET  ENT BACK'});
+      v.set({sample:1,mesh:mesh,head:'CARDPUTER ADV  '+status,
+        foot:'ARROWS VIEW  L LIGHT  J ANGLE',hint:'SPACE SPIN  R RESET  ENT BACK'});
       sampleStatus=status;
       if(first)console.log('COMPANION_3D_READY');
     }

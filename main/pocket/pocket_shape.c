@@ -1,6 +1,9 @@
 #include "pocket_shape.h"
 #include "pocket_api.h"
 #include "pocket_shiki_frame.h"
+#ifdef ESP_PLATFORM
+#include "pocket_fs.h"
+#endif
 #include "ayatsuri/ayatsuri_transform.h"
 #include "ayatsuri/ayatsuri_visibility.h"
 #include "ayatsuri/ayatsuri_shade.h"

@@ -63,6 +63,10 @@ void pocket_fs_pump(void);
 // change of owner would make unreachable.
 void pocket_fs_set_owner(const char *app_id);
 
+// Borrows a firmware-lifetime view of a read-only assets:/ file.
+// Returns NULL on success or a PocketError code. No owner or handle is needed.
+const char *pocket_fs_asset_view(const char *path,size_t len,const uint8_t **data,size_t *bytes);
+
 // Reads for another native surface -- pocket_av.c's audio.player, which needs a
 // clip's bytes and has no JS round trip to get them through. `read_all` takes
 // the whole file, and `out` may be NULL to ask only how big it is; `read_at`
