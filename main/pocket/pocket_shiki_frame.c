@@ -203,7 +203,8 @@ typedef struct {
     uint16_t max_segments; /* 0 = KSN_PROC_SEGMENTS (no option) */
     uint16_t spare;        /* entries past max_segments, when spare_set */
     bool spare_set;        /* false: as many again as max_segments */
-    bool buffer_mesh;      /* rasterize the pending mesh before the first LCD write */
+    bool buffer_mesh;      /* rasterize a new mesh before the first LCD write */
+    bool buffer_due;       /* the current geometry is still awaiting its first image read */
 } proc_surface;
 static proc_surface surfaces[PROC_SURFACES];
 /* Native heap, separately accounted from guest and Shiki heaps. */
@@ -213,7 +214,7 @@ static struct {
     uint16_t *pixels;
     ksn_rect bounds;
     size_t bytes;
-    bool reported;
+    bool reported,used;
 } mesh_image;
 #ifdef KSN_MESH_Q7_CERTIFIED_PROTOTYPE
 /* Shared by the same serialized renderer as depth_workspace, never a DMA loan. */
@@ -845,23 +846,31 @@ static void mesh_image_drop(void){
     free(mesh_image.pixels);
     mesh_image.pixels=NULL;
     mesh_image.bytes=0;
+    mesh_image.used=false;
+}
+
+static void mesh_image_finish(ksn_result result){
+    if(result==KSN_OK&&mesh_image.used)surfaces[0].buffer_due=false;
+    mesh_image_drop();
 }
 
 static void mesh_image_prepare(void){
     const proc_surface *surface=&surfaces[0];
     const ksn_mesh_snapshot *mesh=&surface->depth_committed;
     ksn_rect box;
-    if(mesh_image.pixels||!surface->buffer_mesh||!surface->image_mode||!surface->pending||
+    if(mesh_image.pixels||!surface->buffer_mesh||!surface->image_mode||!surface->buffer_due||
+       (!surface->pending&&!surface->has_committed)||
        !mesh->enabled||!image_band_buf||!mesh_image_bounds(mesh,&box))return;
     const unsigned width=box.x1-box.x0;
     const size_t bytes=(size_t)width*(box.y1-box.y0)*sizeof(uint16_t);
     uint16_t *pixels=depth_calloc(1,bytes);
     if(!pixels)return; /* The ordinary strip path remains available under heap pressure. */
+    const uint16_t color=surface->pending?surface->candidate_color:surface->committed_color;
     image_band_valid=false;
     for(unsigned y=box.y0;y<(unsigned)box.y1;){
         unsigned rows=box.y1-y;
         if(rows>PROC_IMAGE_BAND_ROWS)rows=PROC_IMAGE_BAND_ROWS;
-        for(unsigned i=0;i<rows*KSN_PROC_W;i++)image_band_buf[i]=surface->candidate_color;
+        for(unsigned i=0;i<rows*KSN_PROC_W;i++)image_band_buf[i]=color;
         if(!render_rows(surface,surface->candidate,image_band_buf,y,rows)){
             free(pixels);
             return;
@@ -887,6 +896,7 @@ static void mesh_image_copy(unsigned y,unsigned x,unsigned count,uint16_t color,
     const unsigned start=x<(unsigned)box.x0?(unsigned)box.x0:x;
     const unsigned end=x+count>(unsigned)box.x1?(unsigned)box.x1:x+count;
     if(start>=end)return;
+    mesh_image.used=true;
     memcpy(dst+(start-x),mesh_image.pixels+((y-box.y0)*(box.x1-box.x0)+start-box.x0),
            (end-start)*sizeof *dst);
 }
@@ -1426,6 +1436,8 @@ static JSValue commit_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCons
                        POCKET_ERR_BUSY,"Kasane presentation unavailable");
     }
     surface->candidate->ready=true;
+    /* An unbound image can be acknowledged before its first visible read. */
+    surface->buffer_due=surface->buffer_mesh&&surface->depth_committed.enabled;
     surface->pending=true;
     pending_surface=building_surface;
     image_band_valid=false;carry_drop();
@@ -1919,7 +1931,7 @@ ksn_result pocket_proc_backdrop(void *ctx,uint16_t y,uint16_t rows,uint16_t *pix
     return !frame||render_rows(surface,frame,pixels,y,rows)?KSN_OK:KSN_INVALID;
 }
 void pocket_proc_present_result(ksn_result result){
-    mesh_image_drop();
+    mesh_image_finish(result);
     carry_drop();
     proc_surface *surface=&surfaces[pending_surface];
     bool repairing=false;
@@ -1962,4 +1974,5 @@ void pocket_proc_present_result(ksn_result result){
 void pocket_proc_overlay_present_result(ksn_result result){
     if(any_pending()&&surfaces[pending_surface].image_mode)
         pocket_proc_present_result(result);
+    else mesh_image_finish(result);
 }

@@ -53,7 +53,19 @@ static void buffered_image(JSContext *ctx){
   pocket_proc_mesh_memory(&memory);
   REQUIRE(!memory.staged&&pocket_proc_pending()==!attempt);
  }
- pocket_proc_mesh_fail_after(-1);pocket_proc_reset();
+ pocket_proc_mesh_fail_after(-1);
+ eval_ok(ctx,"P.beginMeshFrame(2178,1024,8000000,8)");
+ append(ctx,&mesh,z);eval_ok(ctx,"P.commit()");
+ pocket_proc_present_result(KSN_OK); /* Commit before the view binds the image. */
+ pocket_proc_prepare_render(4);
+ pocket_proc_mesh_bytes memory;
+ pocket_proc_mesh_memory(&memory);REQUIRE(memory.staged==21*21*2);
+ REQUIRE(port.read_rows(port.ctx,0,0,10,4,0,240,actual+10*240,240)==KSN_OK);
+ REQUIRE(!memcmp(actual+10*240,expected+10*240,4*240*sizeof(uint16_t)));
+ pocket_proc_present_result(KSN_OK);
+ pocket_proc_prepare_render(4);
+ pocket_proc_mesh_memory(&memory);REQUIRE(!memory.staged);
+ pocket_proc_reset();
  puts("MESH_BUFFERED_IMAGE_PASS bounded raster rows span repair fallback release");
 }
 static void direct(void){
