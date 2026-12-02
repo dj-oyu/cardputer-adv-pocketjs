@@ -1,7 +1,7 @@
 'use strict';
 
-globalThis.openCompanionSample = function (shiki) {
-  const model = pocket.ayatsuri.modelOpen('assets:/cardputer-adv.aynm');
+globalThis.openCompanionSample = function (shiki, {asset, startYaw}) {
+  const model = pocket.ayatsuri.modelOpen(asset);
   let actor;
   try {
     actor = model.instance();
@@ -10,7 +10,7 @@ globalThis.openCompanionSample = function (shiki) {
     const keys = pocket.input.keys;
     const radians = Math.PI / 180;
     const presets = [[0,0],[75,15],[180,15]];
-    let yaw = 15, pitch = 15, preset = 0, spinTime = 0, spinning = false, dirty = true;
+    let yaw = startYaw, pitch = 15, preset = 0, spinTime = 0, spinning = false, dirty = true;
 
     function action(name) {
       if (name === 'left') yaw = (yaw + 345) % 360;
@@ -40,7 +40,8 @@ globalThis.openCompanionSample = function (shiki) {
         dirty = true;
       }
       if (keys.pressed('r')) {
-        yaw = pitch = 15;
+        yaw = startYaw;
+        pitch = 15;
         preset = spinTime = 0;
         light[0] = -1;
         spinning = false;
@@ -51,7 +52,7 @@ globalThis.openCompanionSample = function (shiki) {
         camera[0] = horizontal * Math.sin(yaw * radians);
         camera[1] = -400 * Math.sin(pitch * radians);
         camera[2] = horizontal * Math.cos(yaw * radians);
-        // This model needs at most 4,844 packet bytes across the camera steps.
+        // Both bundled models are checked against this packet budget.
         shiki.beginMeshFrame(0x0882, 5120, 800000, 8);
         actor.evaluate(camera, light);
         actor.submit();

@@ -10,15 +10,17 @@ const sourceHash = '50c2b2a72694dd7461125489d99a2f863630bb0c224f86f98f95dda15ae4
 const output = path.join(__dirname, 'cardputer_adv.aynm');
 const pose = [0, 0, 0, 0, 0, 0, 1, 1, 1];
 
-function assembledMesh(stl) {
+function readStl(stl, keep = () => true) {
+  if (stl.length < 84 || stl.length !== 84 + 50 * stl.readUInt32LE(80)) {
+    throw Error('Expected a binary STL');
+  }
   const points = [], faces = [], vertices = new Map();
   for (let start = 84; start < stl.length; start += 50) {
     const triangle = Array.from({length: 3}, (_, corner) => {
       const offset = start + 12 + corner * 12;
       return Array.from({length: 3}, (_, axis) => Math.round(stl.readFloatLE(offset + axis * 4) * 1000));
     });
-    // The official STL places a disassembled copy of each part beside the assembled device.
-    if (triangle.some(point => Math.abs(point[1]) >= 45000)) continue;
+    if (!keep(triangle)) continue;
     const indices = triangle.map(point => {
       const key = point.join(',');
       if (!vertices.has(key)) {
@@ -112,10 +114,14 @@ function reducedMesh(faces, points, limit, error) {
   return {vertices, indices};
 }
 
-function addSurface(nodes, name, albedo, {vertices, indices}) {
+function cardputerPosition([x, y, z]) {
   // CAD is left-right along Y, bottom-top along -X and front along Z.
-  // Exchanging X and Y reverses winding, so exchange two corners on each face.
-  const positions = Float32Array.from(vertices.flatMap(([x, y, z]) => [.87*y, .87*x, .87*z]));
+  return [.87*y, .87*x, .87*z];
+}
+
+// Both CAD-to-view transforms reflect the input axes, reversing face winding.
+function addSurface(nodes, name, albedo, {vertices, indices}, toView = cardputerPosition) {
+  const positions = Float32Array.from(vertices.flatMap(toView));
   const faces = [];
   const normals = new Float64Array(positions.length);
   for (let t = 0; t < indices.length; t += 3) {
@@ -152,7 +158,8 @@ async function main() {
   if (createHash('sha256').update(stl).digest('hex') !== sourceHash) throw Error('Unexpected Cardputer ADV STL revision');
   await Promise.all([MeshoptSimplifier.ready, MeshoptClusterizer.ready]);
 
-  const {points, faces} = assembledMesh(stl);
+  // The official STL places a disassembled copy of each part beside the assembled device.
+  const {points, faces} = readStl(stl, triangle => triangle.every(point => Math.abs(point[1]) < 45000));
   const parts = new Map(components(faces, points.length).map(part => [part.length, part]));
   if (parts.size !== 6) throw Error('Unexpected assembly layout');
   const nodes = [{index:0, name:'root', parent:-1, enabled:true, kind:'group', pose}];
@@ -178,4 +185,5 @@ async function main() {
   console.log(data.length, 'bytes');
 }
 
-main().catch(error => {console.error(error.message); process.exitCode = 1;});
+if (require.main === module) main().catch(error => {console.error(error.message); process.exitCode = 1;});
+module.exports = {readStl, reducedMesh, addSurface, pose};

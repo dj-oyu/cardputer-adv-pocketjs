@@ -217,7 +217,7 @@ idf_component_register(SRCS "hal/usb_console.c" "hal/rtc_task.c" "hal/fpu_latenc
              fatfs esp_driver_sdspi sdmmc
              opus minimp3
     EMBED_TXTFILES "../apps/hello/main.js" "../apps/kasane/demo.js" "../apps/kasane/proc_megademo.js" "../apps/kasane/grid_fold.js" "../apps/kasane/grid_lab.js" ${KASANE_VIDEO_LAB_SOURCE} "../apps/imucal/imucal.js" "../apps/pet/pet.js" ${COMPANION_APP_SOURCE} "../apps/deskclock/deskclock.js" "../apps/player/player.js" "../apps/stress/stress.js" ${POCKET_SHIKI_DEBUG_APPS} "../apps/lcdcatch/lcd_catch.js" ${DERBY_WATCH_SOURCE} "../apps/bigwave/big_wave.js" "../apps/netcheck/netcheck.js" "../apps/netcheck/tlscycle.js"
-    EMBED_FILES "../apps/pet/assets/pets-compact.bin" "../apps/companion/cardputer_adv.aynm"
+    EMBED_FILES "../apps/pet/assets/pets-compact.bin" "../apps/companion/cardputer_adv.aynm" "../apps/companion/stackchan.aynm"
     LDFRAGMENTS ${POCKET_LDFRAGMENTS})
 target_link_libraries(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=xQueueCreateMutex" "-Wl,--wrap=vQueueDelete")

@@ -691,6 +691,8 @@ extern const char asset_imucal_start[] asm("_binary_imucal_js_start");
 extern const char asset_imucal_end[]   asm("_binary_imucal_js_end");
 extern const char asset_cardputer_start[] asm("_binary_cardputer_adv_aynm_start");
 extern const char asset_cardputer_end[]   asm("_binary_cardputer_adv_aynm_end");
+extern const char asset_stackchan_start[] asm("_binary_stackchan_aynm_start");
+extern const char asset_stackchan_end[]   asm("_binary_stackchan_aynm_end");
 
 // `text` is not decoration: EMBED_TXTFILES appends a NUL and EMBED_FILES does
 // not, and asset_size() has to know which. It is recorded per row rather than
@@ -701,6 +703,7 @@ static const fs_asset_t ASSETS[]={
     {"hello.js",  asset_hello_start,  asset_hello_end,  true},
     {"imucal.js", asset_imucal_start, asset_imucal_end, true},
     {"cardputer-adv.aynm", asset_cardputer_start, asset_cardputer_end, false},
+    {"stackchan.aynm", asset_stackchan_start, asset_stackchan_end, false},
     // chime.wav/chime.pok/tone.pok and the three test-*.mp3 fixtures that used
     // to live here were the dev/test rows for apps/streamplay, apps/opusplay,
     // apps/opusfit and apps/mp3play -- all four apps and their assets were

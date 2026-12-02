@@ -9,17 +9,23 @@ let onAction, physical=null, inputClosed=false, framesClosed=false;
 const input={onAction(fn){onAction=fn;return{close(){inputClosed=true;}};},
   keys:{pressed(name){return name===physical;}}};
 const images=[],texts=[];
+const bundledAssets=new Map([
+  ['assets:/cardputer-adv.aynm','cardputer_adv.aynm'],
+  ['assets:/stackchan.aynm','stackchan.aynm']
+]);
 let screen, mounts=0, modelOpens=0, actorsClosed=0, modelsClosed=0, submits=0,
-  framesCommitted=0, resourceCount=0, beginError, badModel, brightness, cameraX, cameraZ;
+  framesCommitted=0, resourceCount=0, beginError, badModel, brightness, cameraX, cameraZ, openedAsset;
 const shiki={resource(options){assert.equal(options.bufferMesh,true);++resourceCount;return {};},beginMeshFrame(){
   if(beginError){const error=beginError;beginError=null;throw Object.assign(new Error(error),{code:error});}
 },commit(){framesCommitted++;}};
 const ayatsuri={modelOpen(asset){
-  assert.equal(asset,'assets:/cardputer-adv.aynm');
-  const bytes=fs.readFileSync(path.join(__dirname,'../apps/companion/cardputer_adv.aynm'));
+  assert(bundledAssets.has(asset));
+  assert.equal(modelOpens,modelsClosed,'the previous model has already been closed');
+  const bytes=fs.readFileSync(path.join(__dirname,'../apps/companion',bundledAssets.get(asset)));
   assert.equal(bytes.subarray(0,4).toString(),'AYNM');
   assert(bytes.length<=22*1024);
   if(badModel)throw new Error('test asset rejected');
+  openedAsset=asset;
   ++modelOpens;
   return{dispose(){++modelsClosed;},instance(){return{
     evaluate(camera,light){cameraX=camera[0];cameraZ=camera[2];brightness=light[0];},
@@ -50,6 +56,7 @@ key('right');key('accept');assert.equal(wake,420);key('accept');assert.equal(wak
 key('right');key('accept');assert.equal(timer,300);key('accept');assert.equal(timer,null);
 const painted=images.length;hooks.resume({suspendedMs:5000});assert(images.length>painted,'resume repaints');
 key('right');assert(screen.head.includes('AYATSURI 3D'));assert.equal(chunks.size,0);
+assert.equal(screen.line0,'CARDPUTER ADV');assert(screen.line1.endsWith('1/2'));
 beginError='BUSY';key('accept');assert.equal(screen.sample,0);assert.equal(submits,0);
 ctx.frame();assert.equal(screen.sample,1);assert.equal(framesCommitted,1);assert(screen.head.includes('CARDPUTER ADV'));
 const homeX=cameraX;key('right');assert(cameraX>homeX);
@@ -63,10 +70,14 @@ press('j');assert.equal(cameraX,0);assert.equal(cameraZ,400);
 press('j');assert(cameraX>300);press('j');assert(cameraZ<0);
 press('r');assert.equal(cameraX,homeX);assert(brightness<0);assert(screen.head.includes('STILL'));
 key('accept');assert.equal(screen.sample,0);assert.equal(actorsClosed,1);assert.equal(modelsClosed,1);
+key('down');assert.equal(screen.line0,'STACKCHAN');assert(screen.line1.endsWith('2/2'));
 badModel=true;key('accept');assert.equal(screen.foot,'3D MODEL ERROR');badModel=false;
 beginError='LIMIT_EXCEEDED';key('accept');assert.equal(screen.foot,'3D DRAW ERROR');
-key('accept');assert.equal(screen.sample,1);
-hooks.suspend();hooks.resume();assert.equal(screen.sample,0);
-key('accept');assert.equal(screen.sample,1);assert.equal(mounts,1);assert.equal(resourceCount,1);
+key('accept');assert.equal(screen.sample,1);assert(screen.head.includes('STACKCHAN'));
+assert.equal(openedAsset,'assets:/stackchan.aynm');assert(cameraX>homeX);
+hooks.suspend();hooks.resume();assert.equal(screen.sample,0);assert.equal(screen.line0,'STACKCHAN');
+key('accept');assert.equal(screen.sample,1);assert.equal(openedAsset,'assets:/stackchan.aynm');
+key('accept');key('up');key('accept');assert.equal(openedAsset,'assets:/cardputer-adv.aynm');
+assert.equal(mounts,1);assert.equal(resourceCount,1);
 hooks.stop();assert(inputClosed&&framesClosed);assert.equal(actorsClosed,modelOpens);assert.equal(modelsClosed,modelOpens);
-console.log('PASS: companion pages, 3D controls, BUSY/error recovery, suspend and source disposal');
+console.log('PASS: companion pages, both CAD models, 3D controls, BUSY/error recovery, suspend and source disposal');

@@ -1,6 +1,10 @@
 (function(){
 var art=pocket.kasane.resource('pets'),v=pocket.kasane.mount('companion'),p=pocket.pet;
 var pg=['CODEX','CLAUDE','ALARM','TIMER','AYATSURI 3D'],sample=null,mesh=null,sampleStatus='';
+var models=[
+  {name:'CARDPUTER ADV',asset:'assets:/cardputer-adv.aynm',startYaw:15},
+  {name:'STACKCHAN',asset:'assets:/stackchan.aynm',startYaw:30}
+],modelIndex=0;
 var wk=p.clock().wakeMinute,s={g:0,d:p.select(),e:wk<0?420:wk,m:5,x:''};
 function hh(n){return('0'+Math.floor(n/60)).slice(-2)+':'+('0'+n%60).slice(-2);}
 function lf(r,n){if(r===null||n===null)return'--';var d=Math.max(0,r-n);return Math.floor(d/3600)+'h '+Math.floor(d%3600/60)+'m';}
@@ -17,7 +21,8 @@ f='UP/DOWN 5 MIN  ENTER SET/OFF';i='L/R PAGE  ESC HOME';
 }else if(t.g===3){var r=p.timer('companion.timer');l[0]=r===null?'TIMER READY':'COUNTING DOWN';
 l[1]=r===null?t.m+' MINUTES':Math.ceil(r)+' SECONDS';l[2]='WORKS FROM HOME';l[3]='SNOOZE: 5 MIN';
 f='UP/DOWN MIN  ENTER START/STOP';i='L/R PAGE  ESC HOME';
-}else{l[0]='CARDPUTER ADV';l[1]='M5STACK CAD MODEL';f='ENTER OPEN';i='L/R PAGE  ESC HOME';
+}else{l[0]=models[modelIndex].name;l[1]='M5STACK CAD '+(modelIndex+1)+'/'+models.length;
+f='UP/DOWN MODEL  ENTER OPEN';i='L/R PAGE  ESC HOME';
 }
 return{h:h,l:l,f:t.x||f,i:i};
 }
@@ -34,7 +39,7 @@ function openSample(){
   }
   try{
     pocket.app.load('ayatsuri-sample');
-    sample=openCompanionSample(shiki);
+    sample=openCompanionSample(shiki,models[modelIndex]);
   }catch(error){failSample('3D MODEL ERROR',error);return;}
   try{if(!mesh)mesh=shiki.resource({maxSegments:1,spare:0,bufferMesh:true});}
   catch(error){failSample('3D DRAW ERROR',error);}
@@ -48,10 +53,10 @@ function paintSample(deltaMs){
     var status=sample.frame(sampleStatus?deltaMs:0);
     if(status!==sampleStatus){
       var first=!sampleStatus;
-      v.set({sample:1,mesh:mesh,head:'CARDPUTER ADV  '+status,
+      v.set({sample:1,mesh:mesh,head:models[modelIndex].name+'  '+status,
         foot:'ARROWS VIEW  L LIGHT  J ANGLE',hint:'SPACE SPIN  R RESET  ENT BACK'});
       sampleStatus=status;
-      if(first)console.log('COMPANION_3D_READY');
+      if(first)console.log('COMPANION_3D_READY '+models[modelIndex].name);
     }
   }catch(error){
     if(!error||error.code!=='BUSY')failSample('3D DRAW ERROR',error);
@@ -72,6 +77,7 @@ var d=e.action==='up'?1:-1;
 if(s.g<2){s.d=(s.d+d+12)%12;try{p.select(s.d);}catch(er){fl(er);}}
 else if(s.g===2)s.e=(s.e+d*5+1440)%1440;
 else if(s.g===3)s.m=Math.max(1,Math.min(120,s.m+d));
+else if(s.g===4)modelIndex=(modelIndex-d+models.length)%models.length;
 }else if(e.action==='accept'){
 if(s.g===4){openSample();if(sample)return;}
 try{

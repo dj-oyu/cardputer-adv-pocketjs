@@ -77,11 +77,11 @@ PC↔デバイスの双方向通信は`pocket.pet`ではなく`pocket.bridge`（
 ## Ayatsuri 3Dサンプル
 
 
-通常ビルドの `PET COMPANION` にある `AYATSURI 3D` ページで、M5Stack公式CADをもとにした Cardputer ADV を表示します。矢印キーで視点を変え、画面、56個のキー、側面と裏面の形状を確認できます。PC同期、Wi-Fi、SDカード、診断ビルドの設定なしで起動できます。
+通常ビルドの `PET COMPANION` にある `AYATSURI 3D` ページで、M5Stack公式CADをもとにした Cardputer ADV と StackChan を表示します。Cardputer ADV では画面と56個のキー、StackChan では曲面の筐体と台座、首まわりの部品の重なりを確認できます。PC同期、Wi-Fi、SDカード、診断ビルドの設定なしで起動できます。
 
 ### 画面と操作
 
-ページ順は `CODEX → CLAUDE → ALARM → TIMER → AYATSURI 3D → CODEX` です。`AYATSURI 3D` ページでは `Enter` でサンプルを開きます。既存4ページの上下と `Enter` の操作はそのまま使えます。3D表示中は次の入力をサンプルが処理します。
+ページ順は `CODEX → CLAUDE → ALARM → TIMER → AYATSURI 3D → CODEX` です。`AYATSURI 3D` ページでは `↑` と `↓` でモデルを選び、`Enter` で開きます。別のモデルを見るときは `Enter` で選択画面に戻ります。3D表示中は次の入力をサンプルが処理します。
 
 | キー | 操作 |
 | --- | --- |
@@ -94,13 +94,14 @@ PC↔デバイスの双方向通信は`pocket.pet`ではなく`pocket.bridge`（
 | `Enter` | 3D表示を閉じて `AYATSURI 3D` ページに戻る。 |
 | `Esc` | ホストの通常のBack操作でホームに戻る。 |
 
-開くたびに、正投影カメラの回転角15°・仰角15°、左上からの光、自動回転停止で始まります。画面には `STILL` または `SPIN` と操作キーを表示します。キーは押下時に処理します。通知が入力を占有する間はホストに任せます。3Dの設定はセッション内だけに持ちます。
+開くたびに、正投影カメラの回転角15°（Cardputer ADV）または30°（StackChan）、仰角15°、左上からの光、自動回転停止で始まります。画面には `STILL` または `SPIN` と操作キーを表示します。キーは押下時に処理します。通知が入力を占有する間はホストに任せます。モデルの選択は同じアプリセッション内で保持します。
 
 ### モデルと描画
 
-- M5Stackの公式STLから組み立て済みの形状を取り出し、キーの天面、筐体の段差、画面の位置と外形、背面を表示用に軽量化しています。微細な穴、部品の内部形状、印字は省略し、表示用の色を割り当てています。MITライセンスの原文を `apps/companion/LICENSE-M5Stack` に同梱しています。 [Cardputer-Adv.stl](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K132-Adv_Cardputer-Adv/Structures/Cardputer-Adv.stl) · [上流ライセンス](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/LICENSE)
-- 生成したAYNM v1はファームウェアの `assets:/cardputer-adv.aynm` に同梱します。`pocket.ayatsuri.modelOpen()` にパスを渡すと、フラッシュ上の読み取り専用データからモデルを開きます。JavaScriptのヒープには可変のInstanceを確保します。
-- 表示を変えたターンにだけ `beginMeshFrame()` → `evaluate(camera, light)` → `submit()` → `commit()` を呼びます。自動回転中は `deltaMs` に基づいて0.25秒ごとにカメラを15°進めます。フレーム候補の上限は5,120 B、workは800,000、深度作業領域は8行（7,680 B）です。LCDの転送単位に含まれる行をまとめて描画できます。同梱モデルの264視点を確認したとき、フレーム候補は最大4,844 Bでした。
+- Cardputer ADVは組み立て済みの公式STLからキーの天面、筐体、表示面を取り出した262三角形のモデルです。 [Cardputer-Adv.stl](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K132-Adv_Cardputer-Adv/Structures/Cardputer-Adv.stl)
+- StackChanは公式STLの本体、台座、サーボ筐体とCoreS3の表示部を位置合わせした400三角形のモデルです。微細な形状を省略し、部品に表示用の色を割り当てています。MITライセンスの原文を `apps/companion/LICENSE-M5Stack` に同梱しています。 [StackChan CAD](https://github.com/m5stack/M5_Hardware/tree/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K151_StackChan/Structures) · [CoreS3.stl](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K128_CoreS3/Structures/CoreS3.stl) · [上流ライセンス](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/LICENSE)
+- 生成したAYNM v1は `assets:/cardputer-adv.aynm` と `assets:/stackchan.aynm` に同梱します。`pocket.ayatsuri.modelOpen()` は選んだモデルをフラッシュから開き、JavaScriptのヒープにそのモデルの可変Instanceを確保します。
+- 表示を変えたターンにだけ `beginMeshFrame()` → `evaluate(camera, light)` → `submit()` → `commit()` を呼びます。自動回転中は `deltaMs` に基づいて0.25秒ごとにカメラを15°進めます。フレーム候補の上限は5,120 B、workは800,000、深度作業領域は8行（7,680 B）です。両モデルを264視点、2種類の照明で確認したとき、フレーム候補の最大はCardputer ADVで4,844 B、StackChanで4,804 Bでした。
 - `kasane.mount('companion')` は既存どおりセッションに1回です。同じスキーマにShikiの画像を表示するノードを追加し、3D表示中だけ有効にします。Shikiの画像リソースは最初に必要になったときに作り、同じセッション内で使い回します。
 - 3D画像は `shiki.resource({maxSegments:1, spare:0, bufferMesh:true})` で作ります。新しい視点を転送する前に、モデルの外接矩形を一時RGB565バッファへ描き切ります。LCDに送る帯は完成した画素を読み、提示結果を受けてバッファを解放します。メモリが足りないときは帯ごとの描画に切り替わります。
 
@@ -110,7 +111,11 @@ Node.js 22以降で、上記の改訂のSTLを取得して次のコマンドを�
 npm install --prefix apps/companion --no-save --package-lock=false meshoptimizer@1.1.1
 node apps/companion/generate_ayatsuri_model.cjs Cardputer-Adv.stl
 node apps/companion/generate_ayatsuri_model.cjs Cardputer-Adv.stl --check
+node apps/companion/generate_stackchan_model.cjs ./stl
+node apps/companion/generate_stackchan_model.cjs ./stl --check
 ```
+
+StackChanの入力フォルダには `StackChan-MainBody.stl`、`StackChan-Base.stl`、`StackChan-ServoBody.stl`、`CoreS3.stl` を置きます。
 
 ### 失敗と終了
 
@@ -123,7 +128,7 @@ node apps/companion/generate_ayatsuri_model.cjs Cardputer-Adv.stl --check
 | 確認 | 合格条件 |
 | --- | --- |
 | 通常ビルドと生成 | 診断設定や非公開ファイルを含めずにビルドできる。モデルを再生成したバイト列が同梱データと一致する。 |
-| 実機での操作 | ホームから3D表示を開ける。回転の開始・停止、視点、照明、プリセットが表どおりに反映される。停止中にカメラを回し、画面、56キーの配置、側面と裏面を確認できる。 |
+| 実機での操作 | ホームから3D表示を開き、両モデルを選べる。回転の開始・停止、視点、照明、プリセットが表どおりに反映される。停止中にカメラを回し、それぞれの側面と裏面を確認できる。 |
 | 戻る・開き直す | `Enter`、`Esc`、常駐からの復帰、別アプリを起動してからの再入場を確認する。3D表示の開閉を繰り返しても資源が増え続けず、既存4ページ、通知、目覚まし、タイマーが従来どおり使える。 |
 | 失敗からの復帰 | 不正なモデルとフレーム上限超過をホスト試験で再現し、既存ページへ戻れることを確認する。`BUSY` と一時的な提示I/O失敗では組み立て途中のフレームが表示されず、次の表示が復帰する。 |
 | 実機の資源使用量 | 初回3D表示までの時間、自動回転中のフレーム時間、最低空き内部ヒープと最大連続空き領域、3Dを閉じた後のヒープを同一ビルドで記録する。試験中にOOM、意図しない再起動、ホストの常駐復帰の退行がない。 |
