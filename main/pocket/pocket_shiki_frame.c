@@ -204,6 +204,7 @@ typedef struct {
     uint16_t spare;        /* entries past max_segments, when spare_set */
     bool spare_set;        /* false: as many again as max_segments */
     bool buffer_mesh;      /* rasterize a new mesh before the first LCD write */
+    bool fast_mesh;        /* opt into float interpolation for opaque CAD */
     bool buffer_due;       /* the current geometry is still awaiting its first image read */
 } proc_surface;
 static proc_surface surfaces[PROC_SURFACES];
@@ -820,7 +821,9 @@ static bool render_rows(const proc_surface *surface,const ksn_proc_frame *frame,
     if(mesh->enabled&&prepared&&prepared->valid)
         return ksn_mesh_prepared_render(prepared,pixels,y,rows,depth_workspace,depth_rows);
 #endif
-    return !mesh->enabled||ksn_mesh_render(mesh,pixels,y,rows,depth_workspace,depth_rows);
+    if(!mesh->enabled)return true;
+    if(surface->fast_mesh)return ksn_mesh_render_opaque_fast(mesh,pixels,y,rows,depth_workspace,depth_rows);
+    return ksn_mesh_render(mesh,pixels,y,rows,depth_workspace,depth_rows);
 }
 
 static bool mesh_image_bounds(const ksn_mesh_snapshot *mesh,ksn_rect *bounds){
@@ -1552,6 +1555,12 @@ static JSValue resource_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCo
         const bool buffer_mesh=JS_IsBool(buffer)&&JS_ToBool(ctx,buffer);
         JS_FreeValue(ctx,buffer);
         if(!valid_buffer)return failure(ctx,op,POCKET_ERR_INVALID_ARGUMENT,"bufferMesh must be boolean");
+        JSValue fast=JS_GetPropertyStr(ctx,argv[0],"fastMesh");
+        if(JS_IsException(fast))return JS_EXCEPTION;
+        const bool valid_fast=JS_IsUndefined(fast)||JS_IsBool(fast);
+        const bool fast_mesh=JS_IsBool(fast)&&JS_ToBool(ctx,fast);
+        JS_FreeValue(ctx,fast);
+        if(!valid_fast)return failure(ctx,op,POCKET_ERR_INVALID_ARGUMENT,"fastMesh must be boolean");
         const unsigned want=segments?segments:KSN_PROC_SEGMENTS;
         if(surfaces[0].candidate&&(surface_segments(&surfaces[0])!=want||
                                    surface_place(&surfaces[0])!=want+(spare_set?spare:want)))
@@ -1559,6 +1568,7 @@ static JSValue resource_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCo
         surfaces[0].max_segments=(uint16_t)segments;
         surfaces[0].spare=(uint16_t)spare;surfaces[0].spare_set=spare_set;
         surfaces[0].buffer_mesh=buffer_mesh;
+        surfaces[0].fast_mesh=fast_mesh;
         return pocket_kasane_proc_resource(ctx);
     }
     if(argc>1||(argc==1&&!surface_index(ctx,argv[0],&index)))

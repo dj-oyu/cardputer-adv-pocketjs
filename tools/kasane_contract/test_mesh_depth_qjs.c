@@ -27,7 +27,8 @@ static void append(JSContext *ctx,ksn_proc_gouraud_patch *p,const float *z){
 }
 static void buffered_image(JSContext *ctx){
  eval_error(ctx,"P.resource({bufferMesh:1})");
- eval_ok(ctx,"P.resource({maxSegments:1,spare:0,bufferMesh:true});P.beginMeshFrame(2178,1024,8000000,8)");
+ eval_error(ctx,"P.resource({fastMesh:1})");
+ eval_ok(ctx,"P.resource({maxSegments:1,spare:0,bufferMesh:true,fastMesh:true});P.beginMeshFrame(2178,1024,8000000,8)");
  ksn_proc_gouraud_patch mesh=triangle(63488);
  float z[3]={0,1,0};
  append(ctx,&mesh,z);eval_ok(ctx,"P.commit()");
@@ -76,6 +77,9 @@ static void direct(void){
  memset(actual,0,sizeof actual);memset(expected,0,sizeof expected);
  REQUIRE(ksn_mesh_render(&s,actual,0,135,one,1));REQUIRE(ksn_mesh_render(&s,expected,0,135,eight,8));
  REQUIRE(!memcmp(actual,expected,sizeof actual)&&actual[12*240+12]==31&&actual[12*240+25]==63488);
+ memset(expected,0,sizeof expected);
+ REQUIRE(ksn_mesh_render_opaque_fast(&s,expected,0,135,eight,8));
+ REQUIRE(!memcmp(actual,expected,sizeof actual));
  ksn_mesh_snapshot too_small={.packets={storage,1,0,0},.work_limit=8000000,.enabled=true};
  REQUIRE(!ksn_mesh_append(&too_small,&red,a,1)&&!too_small.packets.size);
  too_small.packets.capacity=sizeof storage;too_small.work_limit=0;REQUIRE(!ksn_mesh_append(&too_small,&red,a,1));

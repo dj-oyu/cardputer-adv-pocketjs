@@ -15,7 +15,7 @@ const bundledAssets=new Map([
 ]);
 let screen, mounts=0, modelOpens=0, actorsClosed=0, modelsClosed=0, submits=0,
   framesCommitted=0, resourceCount=0, beginError, badModel, brightness, cameraX, cameraZ, openedAsset;
-const shiki={resource(options){assert.equal(options.bufferMesh,true);++resourceCount;return {};},beginMeshFrame(){
+const shiki={resource(options){assert.equal(options.bufferMesh,true);assert.equal(options.fastMesh,true);++resourceCount;return {};},beginMeshFrame(){
   if(beginError){const error=beginError;beginError=null;throw Object.assign(new Error(error),{code:error});}
 },commit(){framesCommitted++;}};
 const ayatsuri={modelOpen(asset){
@@ -45,7 +45,8 @@ const load=name=>vm.runInContext(fs.readFileSync(path.join(__dirname,'../apps/co
 const chunks=new Set();
 const app={start(h){hooks=h;},onFrame(fn){onFrame=fn;return{close(){framesClosed=true;}};},
   load(name){if(!chunks.has(name)){load(files[name]);chunks.add(name);}}};
-const ctx={pocket:{pet,kasane:view,input,app,ayatsuri},console:{log(){}},frame:()=>onFrame({deltaMs:40})};
+const ctx={pocket:{pet,kasane:view,input,app,ayatsuri},console:{log(){}},
+  frame:(deltaMs=40)=>onFrame({deltaMs})};
 vm.createContext(ctx);
 const mount=view.mount;view.mount=(id)=>{++mounts;return mount(id);};
 load('companion.js');
@@ -62,8 +63,12 @@ ctx.frame();assert.equal(screen.sample,1);assert.equal(framesCommitted,1);assert
 const homeX=cameraX;key('right');assert(cameraX>homeX);
 const press=name=>{physical=name;ctx.frame();physical=null;};
 press('space');assert(screen.head.includes('SPIN'));
-const beforeSpin=cameraX;for(let i=0;i<7;i++)ctx.frame();assert(cameraX>beforeSpin);
-press('space');assert(screen.head.includes('STILL'));
+const angle=()=>Math.atan2(cameraX,cameraZ)*180/Math.PI;
+const beforeSpin=angle();
+ctx.frame(18);assert(Math.abs(angle()-(beforeSpin+.648))<1e-4);
+ctx.frame(32);assert(Math.abs(angle()-(beforeSpin+1.8))<1e-4);
+ctx.frame(600);assert(Math.abs(angle()-(beforeSpin+5.04))<1e-4);
+const beforePause=angle();press('space');assert(screen.head.includes('STILL'));assert.equal(angle(),beforePause);
 const stable=framesCommitted;ctx.frame();assert.equal(framesCommitted,stable);
 press('l');assert(brightness>0);
 press('j');assert.equal(cameraX,0);assert.equal(cameraZ,400);

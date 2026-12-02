@@ -10,7 +10,7 @@ globalThis.openCompanionSample = function (shiki, {asset, startYaw}) {
     const keys = pocket.input.keys;
     const radians = Math.PI / 180;
     const presets = [[0,0],[75,15],[180,15]];
-    let yaw = startYaw, pitch = 15, preset = 0, spinTime = 0, spinning = false, dirty = true;
+    let yaw = startYaw, pitch = 15, preset = 0, spinning = false, dirty = true;
 
     function action(name) {
       if (name === 'left') yaw = (yaw + 345) % 360;
@@ -22,14 +22,8 @@ globalThis.openCompanionSample = function (shiki, {asset, startYaw}) {
     }
 
     function frame(deltaMs) {
-      if (spinning) {
-        spinTime += deltaMs;
-        if (spinTime >= 250) {
-          spinTime %= 250;
-          action('right');
-        }
-      }
-      if (keys.pressed('space')) spinning = !spinning;
+      const toggleSpin = keys.pressed('space');
+      if (toggleSpin) spinning = !spinning;
       if (keys.pressed('l')) { light[0] = -light[0]; dirty = true; }
       if (keys.pressed('j')) {
         const view = presets[preset];
@@ -42,9 +36,14 @@ globalThis.openCompanionSample = function (shiki, {asset, startYaw}) {
       if (keys.pressed('r')) {
         yaw = startYaw;
         pitch = 15;
-        preset = spinTime = 0;
+        preset = 0;
         light[0] = -1;
         spinning = false;
+        dirty = true;
+      }
+      if (spinning && !toggleSpin && deltaMs > 0) {
+        // 36 degrees per second. Limit the step after a stalled frame.
+        yaw = (yaw + Math.min(deltaMs, 90) * .036) % 360;
         dirty = true;
       }
       if (dirty) {

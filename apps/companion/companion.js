@@ -41,7 +41,7 @@ function openSample(){
     pocket.app.load('ayatsuri-sample');
     sample=openCompanionSample(shiki,models[modelIndex]);
   }catch(error){failSample('3D MODEL ERROR',error);return;}
-  try{if(!mesh)mesh=shiki.resource({maxSegments:1,spare:0,bufferMesh:true});}
+  try{if(!mesh)mesh=shiki.resource({maxSegments:1,spare:0,bufferMesh:true,fastMesh:true});}
   catch(error){failSample('3D DRAW ERROR',error);}
 }
 function closeSample(){

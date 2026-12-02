@@ -1,4 +1,5 @@
 #include "ksn_mesh_depth.h"
+#include <float.h>
 #include <math.h>
 #include <string.h>
 #include <limits.h>
@@ -67,7 +68,81 @@ static gouraud_edge gouraud_make_edge(const co_vertex *a,const co_vertex *b){
 }
 static double gouraud_edge_value(const gouraud_edge *e,int x,int y){return e->sign*(e->a*x+e->b*y+e->c);}
 
-static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *z){
+typedef struct {float a,b,c,error;} opaque_edge;
+
+static inline bool opaque_inside(float value,const opaque_edge *edge,const gouraud_edge *exact,int x,int y){
+    if(value>edge->error)return true;
+    if(value< -edge->error)return false;
+    const double w=gouraud_edge_value(exact,x,y);
+    return w>0||(w==0&&exact->closed);
+}
+
+static inline unsigned opaque_channel(float value,unsigned maximum){
+    if(value<=0)return 0;
+    if(value>=(float)maximum)return maximum;
+    return (unsigned)(value+.5f);
+}
+
+/* CAD faces use one shade per vertex. Keep the shared-edge rule from the
+ * exact path and use hardware float for the work away from edge boundaries. */
+static bool opaque_triangle(const co_vertex v[3],const gouraud_edge exact[3],double inverse,
+                            int left,int top,int right,int bottom,unsigned y,uint16_t *pixels,float *z){
+    opaque_edge e[3];
+    float r[3],g[3],b[3];
+    double depth_a=0,depth_b=0,depth_c=0;
+    for(unsigned i=0;i<3;i++){
+        e[i]=(opaque_edge){.a=(float)(exact[i].sign*exact[i].a),
+            .b=(float)(exact[i].sign*exact[i].b),.c=(float)(exact[i].sign*exact[i].c)};
+        /* Bound rounding of the float coefficients, multiplies and
+         * additions for integer LCD coordinates. Near an edge use the
+         * canonical double calculation, including its exact tie rule. */
+        e[i].error=8*FLT_EPSILON*(fabsf(e[i].a)*KSN_PROC_W+
+                                 fabsf(e[i].b)*KSN_PROC_H+fabsf(e[i].c));
+        const uint16_t color=v[i].color_a;
+        r[i]=(float)(color>>11);g[i]=(float)((color>>5)&63);b[i]=(float)(color&31);
+        const double weighted_depth=exact[i].sign*(double)v[i].depth*inverse;
+        depth_a+=exact[i].a*weighted_depth;
+        depth_b+=exact[i].b*weighted_depth;
+        depth_c+=exact[i].c*weighted_depth;
+    }
+    const float scale=(float)inverse;
+    const float depth_guard=1e-6f+8*FLT_EPSILON*
+        fmaxf(fabsf(v[0].depth),fmaxf(fabsf(v[1].depth),fabsf(v[2].depth)));
+    for(int yy=top;yy<=bottom;yy++){
+        const float row0=e[0].b*yy+e[0].c,row1=e[1].b*yy+e[1].c,row2=e[2].b*yy+e[2].c;
+        const double depth_row=depth_b*yy+depth_c;
+        const unsigned base=(unsigned)(yy-(int)y)*KSN_PROC_W;
+        for(int x=left;x<=right;x++){
+            float w0=e[0].a*x+row0;
+            if(!opaque_inside(w0,e,exact,x,yy))continue;
+            float w1=e[1].a*x+row1;
+            if(!opaque_inside(w1,e+1,exact+1,x,yy))continue;
+            float w2=e[2].a*x+row2;
+            if(!opaque_inside(w2,e+2,exact+2,x,yy))continue;
+            float depth=(float)(depth_a*x+depth_row);
+            const unsigned at=base+(unsigned)x;
+            if(fabsf(depth-z[at])<=depth_guard){
+                /* Plane association can round a depth tie to either side.
+                 * Use the original barycentric order near a competing face. */
+                const double d0=gouraud_edge_value(exact,x,yy)*inverse;
+                const double d1=gouraud_edge_value(exact+1,x,yy)*inverse;
+                const double d2=gouraud_edge_value(exact+2,x,yy)*inverse;
+                depth=(float)(d0*v[0].depth+d1*v[1].depth+d2*v[2].depth);
+            }
+            if(!isfinite(depth))return false;
+            if(depth<=z[at])continue;
+            z[at]=depth;
+            w0*=scale;w1*=scale;w2*=scale;
+            const unsigned red=opaque_channel(w0*r[0]+w1*r[1]+w2*r[2],31);
+            const unsigned green=opaque_channel(w0*g[0]+w1*g[1]+w2*g[2],63);
+            const unsigned blue=opaque_channel(w0*b[0]+w1*b[1]+w2*b[2],31);
+            pixels[at]=(uint16_t)((red<<11)|(green<<5)|blue);
+        }
+    }
+    return true;
+}
+
+static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *z,bool fast){
     for(unsigned j=0;j<height*KSN_PROC_W;j++)z[j]=-INFINITY;
     size_t offset=0;
     while(offset<s->packets.size){
@@ -77,6 +152,11 @@ static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigne
             if(!co_triangle_at(&view,face,indices))return false;
             bool back;if(!co_triangle_side(&view,face,&back))return false;
             for(unsigned j=0;j<3;j++)if(!co_vertex_at_side(&view,indices[j],back,v+j))return false;
+            if(fast){
+                const float first=(float)y,last=(float)(y+height-1);
+                if((v[0].y<first&&v[1].y<first&&v[2].y<first)||
+                   (v[0].y>last&&v[1].y>last&&v[2].y>last))continue;
+            }
             double area=((double)v[1].x-v[0].x)*((double)v[2].y-v[0].y)-((double)v[1].y-v[0].y)*((double)v[2].x-v[0].x);
             if(!(area>1e-5))return false;
             /* Match painter arithmetic exactly: division per weight can flip
@@ -89,6 +169,11 @@ static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigne
             if(top<(int)y)top=(int)y;
             if(bottom>=(int)(y+height))bottom=(int)(y+height)-1;
             const gouraud_edge edge[3]={gouraud_make_edge(v+1,v+2),gouraud_make_edge(v+2,v),gouraud_make_edge(v,v+1)};
+            if(fast&&area>=.125&&v[0].color_a==v[0].color_b&&
+               v[1].color_a==v[1].color_b&&v[2].color_a==v[2].color_b){
+                if(!opaque_triangle(v,edge,inverse,left,top,right,bottom,y,pixels,z))return false;
+                continue;
+            }
             for(int yy=top;yy<=bottom;yy++)for(int x=left;x<=right;x++){
                 double w[3];bool inside=true;
                 for(unsigned k=0;k<3;k++){w[k]=gouraud_edge_value(edge+k,x,yy);if(w[k]<0||(w[k]==0&&!edge[k].closed))inside=false;}
@@ -112,9 +197,15 @@ static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigne
     }
     return true;
 }
-bool ksn_mesh_render(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *scratch,unsigned rows){
+static bool render(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *scratch,unsigned rows,bool fast){
     if(!s||!s->enabled||!pixels||!scratch||(rows!=1&&rows!=8)||y>KSN_PROC_H||height>KSN_PROC_H-y)return false;
     for(unsigned at=0;at<height;at+=rows){unsigned n=height-at;if(n>rows)n=rows;
-        if(!strip(s,pixels+at*KSN_PROC_W,y+at,n,scratch))return false;}
+        if(!strip(s,pixels+at*KSN_PROC_W,y+at,n,scratch,fast))return false;}
     return true;
+}
+bool ksn_mesh_render(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *scratch,unsigned rows){
+    return render(s,pixels,y,height,scratch,rows,false);
+}
+bool ksn_mesh_render_opaque_fast(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *scratch,unsigned rows){
+    return render(s,pixels,y,height,scratch,rows,true);
 }

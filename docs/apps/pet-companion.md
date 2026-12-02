@@ -101,9 +101,9 @@ PC↔デバイスの双方向通信は`pocket.pet`ではなく`pocket.bridge`（
 - Cardputer ADVは組み立て済みの公式STLからキーの天面、筐体、表示面を取り出した262三角形のモデルです。 [Cardputer-Adv.stl](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K132-Adv_Cardputer-Adv/Structures/Cardputer-Adv.stl)
 - StackChanは公式STLの本体、台座、サーボ筐体とCoreS3の表示部を位置合わせした400三角形のモデルです。微細な形状を省略し、部品に表示用の色を割り当てています。MITライセンスの原文を `apps/companion/LICENSE-M5Stack` に同梱しています。 [StackChan CAD](https://github.com/m5stack/M5_Hardware/tree/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K151_StackChan/Structures) · [CoreS3.stl](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K128_CoreS3/Structures/CoreS3.stl) · [上流ライセンス](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/LICENSE)
 - 生成したAYNM v1は `assets:/cardputer-adv.aynm` と `assets:/stackchan.aynm` に同梱します。`pocket.ayatsuri.modelOpen()` は選んだモデルをフラッシュから開き、JavaScriptのヒープにそのモデルの可変Instanceを確保します。
-- 表示を変えたターンにだけ `beginMeshFrame()` → `evaluate(camera, light)` → `submit()` → `commit()` を呼びます。自動回転中は `deltaMs` に基づいて0.25秒ごとにカメラを15°進めます。フレーム候補の上限は5,120 B、workは800,000、深度作業領域は8行（7,680 B）です。両モデルを264視点、2種類の照明で確認したとき、フレーム候補の最大はCardputer ADVで4,844 B、StackChanで4,804 Bでした。
+- 表示を変えたターンにだけ `beginMeshFrame()` → `evaluate(camera, light)` → `submit()` → `commit()` を呼びます。自動回転中は各フレームの `deltaMs` を使い、通常は毎秒36°進みます。90 msを超えたフレームでは1回の回転を3.24°に抑えます。フレーム候補の上限は5,120 B、workは800,000、深度作業領域は8行（7,680 B）です。回転角3°・仰角15°刻み、2種類の照明で確認したとき、フレーム候補の最大はCardputer ADVで4,880 B、StackChanで4,804 Bでした。
 - `kasane.mount('companion')` は既存どおりセッションに1回です。同じスキーマにShikiの画像を表示するノードを追加し、3D表示中だけ有効にします。Shikiの画像リソースは最初に必要になったときに作り、同じセッション内で使い回します。
-- 3D画像は `shiki.resource({maxSegments:1, spare:0, bufferMesh:true})` で作ります。新しい視点を転送する前に、モデルの外接矩形を一時RGB565バッファへ描き切ります。LCDに送る帯は完成した画素を読み、提示結果を受けてバッファを解放します。メモリが足りないときは帯ごとの描画に切り替わります。
+- 3D画像は `shiki.resource({maxSegments:1, spare:0, bufferMesh:true, fastMesh:true})` で作ります。新しい視点を転送する前に、モデルの外接矩形を一時RGB565バッファへ描き切ります。LCDに送る帯は完成した画素を読み、提示結果を受けてバッファを解放します。メモリが足りないときは帯ごとの描画に切り替わります。
 
 Node.js 22以降で、上記の改訂のSTLを取得して次のコマンドを実行します。生成スクリプトは入力のSHA-256を照合し、既存のAYNMパッカーを呼びます。
 

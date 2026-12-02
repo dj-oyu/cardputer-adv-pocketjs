@@ -21,4 +21,8 @@ bool ksn_mesh_append_sided(ksn_mesh_snapshot *s,const ksn_proc_gouraud_patch *p,
  * pixels. A complete band can be processed in smaller scratch-sized strips. */
 bool ksn_mesh_render(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,
                      float *scratch,unsigned rows);
+/* Same shared-edge coverage, with faster color/depth evaluation for
+ * single-color-per-vertex triangles. Other triangles use the exact path. */
+bool ksn_mesh_render_opaque_fast(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,
+                                 float *scratch,unsigned rows);
 #endif
