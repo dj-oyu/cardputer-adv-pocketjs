@@ -51,7 +51,8 @@ static const char *const CAPS_IMU[]    = {"sensors.imu", NULL};
 static const char *const CAPS_PET_OPT[]= {"sensors.imu", "audio.tone", "pet.companion", NULL};
 static const char *const CAPS_WORK[]   = {"workspace", NULL};
 #ifndef CONFIG_AYATSURI_POSE_DMA_PROBE
-static const char *const CAPS_COMP[]   = {"net.http", "audio.tone", "pet.companion", NULL};
+static const char *const CAPS_COMP[]   = {"net.http", "audio.tone", "pet.companion",
+                                          "input.keys", "kasane.shiki", "kasane.shapes", NULL};
 #endif
 static const char *const CAPS_NET[]    = {"net.wifi", "net.http", NULL};
 static const char *const CAPS_OVERLAY[]= {"ui.overlay", "display.kasane", "time", NULL};
@@ -89,7 +90,7 @@ static const app_manifest_t MANIFESTS[] = {
 #else
     {.id="local.companion", .title="PET COMPANION", .entry="apps/companion/companion.js",
      .runtime=APP_RUNTIME_POCKET, .api=API_0_2,
-     .required=CAPS_KV, .optional=CAPS_COMP, .works=APP_WORKS_NONE},
+     .required=CAPS_KV, .optional=CAPS_COMP, .works=APP_WORKS_NONE, .shiki_bytes=12u*1024u},
 #endif
 
     // A test app (apps/stress/README.md): it draws and churns its own heap,

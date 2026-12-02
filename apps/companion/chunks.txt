@@ -1,0 +1,3 @@
+app local.companion
+ayatsuri-sample ayatsuri_sample.js
+ayatsuri-model ayatsuri_model_data.js

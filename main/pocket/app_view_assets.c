@@ -76,29 +76,38 @@ static const ksn_schema_slot companion_slots[]={
     {"line1",KSN_SLOT_TEXT,47,0,0},{"line2",KSN_SLOT_TEXT,47,0,0},
     {"line3",KSN_SLOT_TEXT,47,0,0},{"foot",KSN_SLOT_TEXT,47,0,0},
     {"hint",KSN_SLOT_TEXT,47,0,0},{"variant",KSN_SLOT_U16,0,0,0},
-    {"resource",KSN_SLOT_RESOURCE,0,0,0}
+    {"resource",KSN_SLOT_RESOURCE,0,0,0},{"sample",KSN_SLOT_U16,0,0,1},
+    {"mesh",KSN_SLOT_RESOURCE,0,0,0}
 };
+enum { COMPANION_SAMPLE_SLOT=9, COMPANION_MESH_SLOT };
+#define COMPANION_PAGE(n) .flags=KSN_SCHEMA_HAS_PAGE,.page={.slot=COMPANION_SAMPLE_SLOT},.page_equals=(n)
 static const ksn_schema_node companion_nodes[]={
-    {.kind=KSN_NODE_RECT,.bounds=RECT(8,27,98,103),.color=COLOR(0x203446ffu)},
+    {.kind=KSN_NODE_IMAGE,.bounds=RECT(0,0,240,135),.resource={.slot=COMPANION_MESH_SLOT},
+     .variant={.slot=LIT,.literal.number=0},.frame={.slot=LIT,.literal.number=0},
+     .source_width=240,.source_height=135,COMPANION_PAGE(1)},
+    {.kind=KSN_NODE_RECT,.bounds=RECT(8,27,98,103),.color=COLOR(0x203446ffu),COMPANION_PAGE(0)},
     {.kind=KSN_NODE_IMAGE,.bounds=RECT(20,32,84,96),.resource={.slot=8},
      .variant={.slot=7},.frame={.slot=LIT,.literal.number=0},
-     .source_width=64,.source_height=64},
+     .source_width=64,.source_height=64,COMPANION_PAGE(0)},
     {.kind=KSN_NODE_TEXT,.bounds=RECT(10,8,235,18),.color=COLOR(0x70e0d1ffu),
      .text={.slot=0},.font=KSN_CAPTION},
     {.kind=KSN_NODE_TEXT,.bounds=RECT(106,32,236,44),.color=COLOR(0xfbe8b8ffu),
-     .text={.slot=1},.font=KSN_CAPTION},
+     .text={.slot=1},.font=KSN_CAPTION,COMPANION_PAGE(0)},
     {.kind=KSN_NODE_TEXT,.bounds=RECT(106,50,236,62),.color=COLOR(0xbdcedbffu),
-     .text={.slot=2},.font=KSN_CAPTION},
+     .text={.slot=2},.font=KSN_CAPTION,COMPANION_PAGE(0)},
     {.kind=KSN_NODE_TEXT,.bounds=RECT(106,68,236,80),.color=COLOR(0xbdcedbffu),
-     .text={.slot=3},.font=KSN_CAPTION},
+     .text={.slot=3},.font=KSN_CAPTION,COMPANION_PAGE(0)},
     {.kind=KSN_NODE_TEXT,.bounds=RECT(106,86,236,98),.color=COLOR(0xbdcedbffu),
-     .text={.slot=4},.font=KSN_CAPTION},
+     .text={.slot=4},.font=KSN_CAPTION,COMPANION_PAGE(0)},
     {.kind=KSN_NODE_TEXT,.bounds=RECT(9,113,237,123),.color=COLOR(0xfbe8b8ffu),
      .text={.slot=5},.font=KSN_CAPTION},
     {.kind=KSN_NODE_TEXT,.bounds=RECT(9,125,237,133),.color=COLOR(0x89a4bffu),
      .text={.slot=6},.font=KSN_CAPTION}
 };
-static const ksn_schema companion={.version=KSN_SCHEMA_ABI_VERSION,.slot_count=9,.node_count=9,
+#undef COMPANION_PAGE
+static const ksn_schema companion={.version=KSN_SCHEMA_ABI_VERSION,
+    .slot_count=sizeof(companion_slots)/sizeof(companion_slots[0]),
+    .node_count=sizeof(companion_nodes)/sizeof(companion_nodes[0]),
     .background=0x091323ffu,.slots=companion_slots,.nodes=companion_nodes};
 
 static const ksn_schema_slot pet_slots[]={
