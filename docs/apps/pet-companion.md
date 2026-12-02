@@ -100,7 +100,7 @@ PC↔デバイスの双方向通信は`pocket.pet`ではなく`pocket.bridge`（
 
 - M5Stackの公式STLから組み立て済みの形状を取り出し、キーの天面、筐体の段差、画面の位置と外形、背面を表示用に軽量化しています。微細な穴、部品の内部形状、印字は省略し、表示用の色を割り当てています。MITライセンスの原文を `apps/companion/LICENSE-M5Stack` に同梱しています。 [Cardputer-Adv.stl](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/Products/K132-Adv_Cardputer-Adv/Structures/Cardputer-Adv.stl) · [上流ライセンス](https://github.com/m5stack/M5_Hardware/blob/98f478a296bf1cd28f1adf86e13a711c9ebe02fa/LICENSE)
 - 生成したAYNM v1はファームウェアの `assets:/cardputer-adv.aynm` に同梱します。`pocket.ayatsuri.modelOpen()` にパスを渡すと、フラッシュ上の読み取り専用データからモデルを開きます。JavaScriptのヒープには可変のInstanceを確保します。
-- 表示を変えたターンにだけ `beginMeshFrame()` → `evaluate(camera, light)` → `submit()` → `commit()` を呼びます。自動回転中は `deltaMs` に基づいて0.25秒ごとにカメラを15°進めます。フレーム候補の上限は8,192 B、workは800,000、深度作業領域は1行です。
+- 表示を変えたターンにだけ `beginMeshFrame()` → `evaluate(camera, light)` → `submit()` → `commit()` を呼びます。自動回転中は `deltaMs` に基づいて0.25秒ごとにカメラを15°進めます。フレーム候補の上限は8,192 B、workは800,000、深度作業領域は8行（7,680 B）です。LCDの転送単位に含まれる行をまとめて描画できます。
 - `kasane.mount('companion')` は既存どおりセッションに1回です。同じスキーマにShikiの画像を表示するノードを追加し、3D表示中だけ有効にします。Shikiの画像リソースは最初に必要になったときに作り、同じセッション内で使い回します。
 
 Node.js 22以降で、上記の改訂のSTLを取得して次のコマンドを実行します。生成スクリプトは入力のSHA-256を照合し、既存のAYNMパッカーを呼びます。
