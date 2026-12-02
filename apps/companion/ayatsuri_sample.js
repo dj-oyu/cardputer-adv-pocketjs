@@ -51,8 +51,8 @@ globalThis.openCompanionSample = function (shiki) {
         camera[0] = horizontal * Math.sin(yaw * radians);
         camera[1] = -400 * Math.sin(pitch * radians);
         camera[2] = horizontal * Math.cos(yaw * radians);
-        // Let the rasterizer process a whole LCD strip per scan of the mesh.
-        shiki.beginMeshFrame(0x0882, 8192, 800000, 8);
+        // This model needs at most 4,844 packet bytes across the camera steps.
+        shiki.beginMeshFrame(0x0882, 5120, 800000, 8);
         actor.evaluate(camera, light);
         actor.submit();
         shiki.commit();
