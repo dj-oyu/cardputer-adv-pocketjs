@@ -11,7 +11,7 @@ const input={onAction(fn){onAction=fn;return{close(){inputClosed=true;}};},
 const images=[],texts=[];
 let screen, mounts=0, modelOpens=0, actorsClosed=0, modelsClosed=0, submits=0,
   framesCommitted=0, resourceCount=0, beginError, badModel, brightness, cameraX, cameraZ;
-const shiki={resource(){++resourceCount;return {};},beginMeshFrame(){
+const shiki={resource(options){assert.equal(options.bufferMesh,true);++resourceCount;return {};},beginMeshFrame(){
   if(beginError){const error=beginError;beginError=null;throw Object.assign(new Error(error),{code:error});}
 },commit(){framesCommitted++;}};
 const ayatsuri={modelOpen(asset){

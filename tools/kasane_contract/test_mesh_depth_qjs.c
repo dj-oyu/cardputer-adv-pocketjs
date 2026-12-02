@@ -25,6 +25,37 @@ static ksn_proc_gouraud_patch triangle(uint16_t color){
 static void append(JSContext *ctx,ksn_proc_gouraud_patch *p,const float *z){
  JSValue v=pocket_proc_native_mesh(ctx,"test",p,z,1);REQUIRE(!JS_IsException(v));JS_FreeValue(ctx,v);
 }
+static void buffered_image(JSContext *ctx){
+ eval_error(ctx,"P.resource({bufferMesh:1})");
+ eval_ok(ctx,"P.resource({maxSegments:1,spare:0,bufferMesh:true});P.beginMeshFrame(2178,1024,8000000,8)");
+ ksn_proc_gouraud_patch mesh=triangle(63488);
+ float z[3]={0,1,0};
+ append(ctx,&mesh,z);eval_ok(ctx,"P.commit()");
+ REQUIRE(pocket_proc_backdrop(NULL,0,135,expected)==KSN_OK);
+ ksn_image_port port;pocket_proc_image_port(&port);
+ for(unsigned attempt=0;attempt<2;attempt++){
+  pocket_proc_mesh_bytes memory;
+  pocket_proc_mesh_fail_after(attempt?0:-1);
+  pocket_proc_prepare_render(4);
+  pocket_proc_mesh_memory(&memory);
+  if(attempt)REQUIRE(!memory.staged);
+  else REQUIRE(memory.staged==21*21*2);
+  for(unsigned y=0;y<135;y+=4){
+   const unsigned rows=135-y<4?135-y:4;
+   REQUIRE(port.read_rows(port.ctx,0,0,y,rows,0,240,actual+y*240,240)==KSN_OK);
+  }
+  REQUIRE(!memcmp(actual,expected,sizeof actual));
+  uint16_t span[32];uint8_t alpha[32];
+  REQUIRE(port.read_span(port.ctx,0,0,12,5,32,span,alpha)==KSN_OK);
+  REQUIRE(!memcmp(span,expected+12*240+5,sizeof span));
+  for(unsigned i=0;i<32;i++)REQUIRE(alpha[i]==255);
+  pocket_proc_present_result(attempt?KSN_OK:KSN_IO);
+  pocket_proc_mesh_memory(&memory);
+  REQUIRE(!memory.staged&&pocket_proc_pending()==!attempt);
+ }
+ pocket_proc_mesh_fail_after(-1);pocket_proc_reset();
+ puts("MESH_BUFFERED_IMAGE_PASS bounded raster rows span repair fallback release");
+}
 static void direct(void){
  uint8_t storage[1024];ksn_mesh_snapshot s={.packets={storage,sizeof storage,0,0},.work_limit=8000000,.enabled=true};
  ksn_proc_gouraud_patch red=triangle(63488),blue=triangle(31);
@@ -107,6 +138,7 @@ int main(void){
  direct();JSRuntime *rt=JS_NewRuntime();REQUIRE(rt);JSContext *ctx=JS_NewContext(rt);REQUIRE(ctx);
  JSValue g=JS_GetGlobalObject(ctx),p=JS_NewObject(ctx);REQUIRE(pocket_shiki_api_install(ctx,p)==ESP_OK);
  REQUIRE(JS_SetPropertyStr(ctx,g,"K",p)>=0);JS_FreeValue(ctx,g);eval_ok(ctx,"globalThis.P=K.shiki;globalThis.pocket={kasane:K}");
+ buffered_image(ctx);
  ksn_proc_gouraud_patch red=triangle(63488),blue=triangle(31);float z[3]={0,0,0};
  /* Reciprocal multiplication and per-weight division differ at an authored
   * material boundary even with one face and uniform depth. Compare actual C

@@ -73,7 +73,7 @@ extern bool pocket_proc_hook_dry;
  * caller rolls back to the mark so the candidate keeps no part of the call.
  * Each returns JS_UNDEFINED or JS_EXCEPTION. */
 typedef struct { uint16_t count,raster; uint8_t ext,surface; size_t depth_bytes; unsigned depth_packets; uint32_t depth_work; } pocket_proc_mark;
-typedef struct {size_t candidate,committed,workspace,metadata;} pocket_proc_mesh_bytes;
+typedef struct {size_t candidate,committed,workspace,metadata,staged;} pocket_proc_mesh_bytes;
 /* Explicit payload/metadata accounting; allocator overhead, guest/model and
  * legacy frame/workspaces are separate. Does not claim physical RAM fitness. */
 void pocket_proc_mesh_memory(pocket_proc_mesh_bytes *out);
