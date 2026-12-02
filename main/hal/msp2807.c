@@ -199,21 +199,46 @@ static void make_line(int y)
 }
 #endif
 
-/* Match the device-tested orientation chart: one window, one RAMWR, CS low
- * until the last scanline, with polling transfers for both commands and pixels. */
+/* SPI command and address phases send these short fields without setting up
+ * a DMA data transfer. The LCD still needs separate D/C levels for each. */
+static esp_err_t send_window_command(spi_device_handle_t panel, uint8_t cmd)
+{
+    spi_transaction_ext_t txn = {
+        .base = {.flags = SPI_TRANS_VARIABLE_CMD, .cmd = cmd},
+        .command_bits = 8,
+    };
+    return spi_device_polling_transmit(panel, &txn.base);
+}
+
+static esp_err_t set_window_axis(spi_device_handle_t panel, uint8_t cmd,
+                                uint16_t first, uint16_t last)
+{
+    gpio_set_level(EXT_CS, 0);
+    gpio_set_level(EXT_DC, 0);
+    esp_err_t err = send_window_command(panel, cmd);
+    if (err == ESP_OK) {
+        spi_transaction_ext_t txn = {
+            .base = {.flags = SPI_TRANS_VARIABLE_ADDR, .addr = ((uint32_t)first << 16) | last},
+            .address_bits = 32,
+        };
+        gpio_set_level(EXT_DC, 1);
+        err = spi_device_polling_transmit(panel, &txn.base);
+    }
+    gpio_set_level(EXT_CS, 1);
+    return err;
+}
+
+/* One window and one RAMWR. Keep CS low until the last pixel transfer. */
 static esp_err_t begin_pixel_window(spi_device_handle_t panel, int left, int right,
                                     int top, int bottom)
 {
-    const uint8_t columns[] = {left >> 8, left & 255, (right - 1) >> 8, (right - 1) & 255};
-    const uint8_t lines[] = {0, top, 0, bottom - 1};
-    esp_err_t err = command(panel, 0x2a, columns, sizeof(columns));
-    if (err == ESP_OK) err = command(panel, 0x2b, lines, sizeof(lines));
+    esp_err_t err = set_window_axis(panel, 0x2a, left, right - 1);
+    if (err == ESP_OK) err = set_window_axis(panel, 0x2b, top, bottom - 1);
     if (err != ESP_OK) return err;
 
-    const uint8_t write_pixels = 0x2c;
     gpio_set_level(EXT_CS, 0);
     gpio_set_level(EXT_DC, 0);
-    err = send(panel, &write_pixels, 1);
+    err = send_window_command(panel, 0x2c);
     gpio_set_level(EXT_DC, 1);
     return err;
 }
