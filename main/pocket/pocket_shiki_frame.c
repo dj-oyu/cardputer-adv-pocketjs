@@ -205,6 +205,7 @@ typedef struct {
     bool spare_set;        /* false: as many again as max_segments */
     bool buffer_mesh;      /* rasterize a new mesh before the first LCD write */
     bool fast_mesh;        /* opt into float interpolation for opaque CAD */
+    bool index_mesh_bands; /* cache decoded faces during mesh image preparation */
     bool buffer_due;       /* the current geometry is still awaiting its first image read */
 } proc_surface;
 static proc_surface surfaces[PROC_SURFACES];
@@ -805,7 +806,7 @@ static bool render_painter_rows(const proc_surface *surface,const ksn_proc_frame
 }
 /* Depth snapshots use their own bounded workspace for any strip height. */
 static bool render_rows(const proc_surface *surface,const ksn_proc_frame *frame,
-                        uint16_t *pixels,int y,int rows){
+                        uint16_t *pixels,int y,int rows,const ksn_mesh_band_index *band_index){
     if(!render_painter_rows(surface,frame,pixels,y,rows))return false;
     /* One buffer: every frame a present draws is the front one, whose
      * depth merge() moved to depth_committed. */
@@ -822,6 +823,7 @@ static bool render_rows(const proc_surface *surface,const ksn_proc_frame *frame,
         return ksn_mesh_prepared_render(prepared,pixels,y,rows,depth_workspace,depth_rows);
 #endif
     if(!mesh->enabled)return true;
+    if(band_index)return ksn_mesh_band_index_render(band_index,pixels,y,rows,depth_workspace);
     if(surface->fast_mesh)return ksn_mesh_render_opaque_fast(mesh,pixels,y,rows,depth_workspace,depth_rows);
     return ksn_mesh_render(mesh,pixels,y,rows,depth_workspace,depth_rows);
 }
@@ -868,13 +870,25 @@ static void mesh_image_prepare(void){
     const size_t bytes=(size_t)width*(box.y1-box.y0)*sizeof(uint16_t);
     uint16_t *pixels=depth_calloc(1,bytes);
     if(!pixels)return; /* The ordinary strip path remains available under heap pressure. */
+    ksn_mesh_band_index *band_index=NULL;
+    /* Allocate the finished image first so index pressure cannot disable buffering. */
+    if(surface->index_mesh_bands&&surface->fast_mesh&&depth_rows==PROC_IMAGE_BAND_ROWS
+#ifdef KSN_MESH_PREPARED_PROTOTYPE
+       &&(!surface->prepared_committed||!surface->prepared_committed->valid)
+#endif
+       ){
+        band_index=depth_calloc(1,ksn_mesh_band_index_bytes());
+        if(band_index&&!ksn_mesh_band_index_build(band_index,mesh)){free(band_index);band_index=NULL;}
+    }
     const uint16_t color=surface->pending?surface->candidate_color:surface->committed_color;
     image_band_valid=false;
     for(unsigned y=box.y0;y<(unsigned)box.y1;){
         unsigned rows=box.y1-y;
-        if(rows>PROC_IMAGE_BAND_ROWS)rows=PROC_IMAGE_BAND_ROWS;
+        const unsigned limit=band_index?PROC_IMAGE_BAND_ROWS-y%PROC_IMAGE_BAND_ROWS:PROC_IMAGE_BAND_ROWS;
+        if(rows>limit)rows=limit;
         for(unsigned i=0;i<rows*KSN_PROC_W;i++)image_band_buf[i]=color;
-        if(!render_rows(surface,surface->candidate,image_band_buf,y,rows)){
+        if(!render_rows(surface,surface->candidate,image_band_buf,y,rows,band_index)){
+            free(band_index);
             free(pixels);
             return;
         }
@@ -882,6 +896,7 @@ static void mesh_image_prepare(void){
             memcpy(pixels+(y+i-box.y0)*width,image_band_buf+i*KSN_PROC_W+box.x0,width*sizeof(uint16_t));
         y+=rows;
     }
+    free(band_index);
     mesh_image.pixels=pixels;mesh_image.bounds=box;mesh_image.bytes=bytes;
 #ifdef ESP_PLATFORM
     if(!mesh_image.reported){
@@ -1538,7 +1553,7 @@ static JSValue resource_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCo
     (void)self;
     const char *op="kasane.shiki.resource";
     unsigned index=0;
-    /* resource({maxSegments, spare, bufferMesh}): surface 0's image, its buffer sized
+    /* resource(options): surface 0's image, its buffer sized
      * for maxSegments + spare (createSurface()'s options for surface 1).
      * Decided before surface 0's first beginFrame allocates it; after that
      * only the same values are accepted. */
@@ -1561,6 +1576,12 @@ static JSValue resource_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCo
         const bool fast_mesh=JS_IsBool(fast)&&JS_ToBool(ctx,fast);
         JS_FreeValue(ctx,fast);
         if(!valid_fast)return failure(ctx,op,POCKET_ERR_INVALID_ARGUMENT,"fastMesh must be boolean");
+        JSValue bands=JS_GetPropertyStr(ctx,argv[0],"indexMeshBands");
+        if(JS_IsException(bands))return JS_EXCEPTION;
+        const bool valid_bands=JS_IsUndefined(bands)||JS_IsBool(bands);
+        const bool index_mesh_bands=JS_IsBool(bands)&&JS_ToBool(ctx,bands);
+        JS_FreeValue(ctx,bands);
+        if(!valid_bands)return failure(ctx,op,POCKET_ERR_INVALID_ARGUMENT,"indexMeshBands must be boolean");
         const unsigned want=segments?segments:KSN_PROC_SEGMENTS;
         if(surfaces[0].candidate&&(surface_segments(&surfaces[0])!=want||
                                    surface_place(&surfaces[0])!=want+(spare_set?spare:want)))
@@ -1569,6 +1590,7 @@ static JSValue resource_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCo
         surfaces[0].spare=(uint16_t)spare;surfaces[0].spare_set=spare_set;
         surfaces[0].buffer_mesh=buffer_mesh;
         surfaces[0].fast_mesh=fast_mesh;
+        surfaces[0].index_mesh_bands=index_mesh_bands;
         return pocket_kasane_proc_resource(ctx);
     }
     if(argc>1||(argc==1&&!surface_index(ctx,argv[0],&index)))
@@ -1856,7 +1878,7 @@ static ksn_result image_span(void *ctx,uint16_t variant,uint16_t frame_number,
         uint32_t band_start=esp_cpu_get_cycle_count();
 #endif
         for(unsigned i=0;i<rows*KSN_PROC_W;i++)image_band[i]=color;
-        if(frame&&!render_rows(surface,frame,image_band,band_y,(int)rows))return KSN_INVALID;
+        if(frame&&!render_rows(surface,frame,image_band,band_y,(int)rows,NULL))return KSN_INVALID;
 #ifdef KASANE_PROC_JS_DIAGNOSTIC
         image_band_cycles+=esp_cpu_get_cycle_count()-band_start;
         image_band_count++;
@@ -1915,7 +1937,7 @@ static ksn_result image_rows(void *ctx,uint16_t variant,uint16_t frame_number,
         const uint32_t pair=(uint32_t)color|(uint32_t)color<<16;
         for(unsigned i=0;i<n/2;i++)w[i]=pair;
     }else for(unsigned i=0;i<n;i++)dst[i]=color;
-    if(frame&&!render_rows(surface,frame,dst,y,rows))return KSN_INVALID;
+    if(frame&&!render_rows(surface,frame,dst,y,rows,NULL))return KSN_INVALID;
 #ifdef KASANE_PROC_JS_DIAGNOSTIC
     image_band_cycles+=esp_cpu_get_cycle_count()-start;
     image_band_count++;
@@ -1938,7 +1960,7 @@ ksn_result pocket_proc_backdrop(void *ctx,uint16_t y,uint16_t rows,uint16_t *pix
     uint16_t color=surface->pending?surface->candidate_color:
         (surface->has_committed?surface->committed_color:0);
     for(unsigned i=0;i<(unsigned)rows*KSN_PROC_W;i++)pixels[i]=color;
-    return !frame||render_rows(surface,frame,pixels,y,rows)?KSN_OK:KSN_INVALID;
+    return !frame||render_rows(surface,frame,pixels,y,rows,NULL)?KSN_OK:KSN_INVALID;
 }
 void pocket_proc_present_result(ksn_result result){
     mesh_image_finish(result);

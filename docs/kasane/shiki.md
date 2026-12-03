@@ -65,6 +65,7 @@
 | `resource({maxSegments, spare}?)`／`createSurface({maxSegments, spare}?)` | `maxSegments` 1〜1,024、`spare` 0〜1,024（省略で `maxSegments` と同じ。面のバッファは `maxSegments + spare` 線分を 1 回だけ確保し、表示中のフレームと組み立て中のフレームがそこに収まる。`docs/vm/qjs-observe.md` §25） | `LIMIT_EXCEEDED`: two surfaces maximum。収まらないフレームは `draw` が `LIMIT_EXCEEDED`（frame drawing limit (… exceed maxSegments + spare)） |
 | `resource({bufferMesh:true})` | 面0の新規メッシュ画像をLCD転送前に描画する。画像外接矩形のRGB565バッファは1回の提示中だけ保持する。既定値は `false`。 | 一時領域が取れない場合は帯ごとの描画を使う。 |
 | `resource({fastMesh:true})` | 面0で各頂点の2色が等しいメッシュを高速化する。輪郭付近は高精度の共有辺判定を使用し、深度は倍精度の平面から評価する。色は単精度で補間する。既定値は `false`。 | 細い三角形や2色のマスクを持つ面は通常のメッシュ描画を使う。 |
+| `resource({indexMeshBands:true})` | `bufferMesh` と `fastMesh` が有効で深度ワーク領域が8行のとき、デコードした頂点と三角形の8行単位の索引を、先行描画の間だけ保持する。既定値は `false`。 | 容量外のメッシュや索引のメモリ不足では、元の先行描画を使う。 |
 
 `pocket.derby.ser()` は JS を通らずに `pocket_proc_draw_numbers()`（`draw` の後半）を呼ぶ。`pocket.shapes` は組み立て中のフレームへ直接書く（`pocket_proc_native_line()` など）。
 

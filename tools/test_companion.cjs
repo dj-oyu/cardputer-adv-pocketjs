@@ -14,8 +14,9 @@ const bundledAssets=new Map([
   ['assets:/stackchan.aynm','stackchan.aynm']
 ]);
 let screen, mounts=0, modelOpens=0, actorsClosed=0, modelsClosed=0, submits=0,
-  framesCommitted=0, resourceCount=0, beginError, badModel, brightness, cameraX, cameraZ, openedAsset;
-const shiki={resource(options){assert.equal(options.bufferMesh,true);assert.equal(options.fastMesh,true);++resourceCount;return {};},beginMeshFrame(){
+  framesCommitted=0, beginError, badModel, brightness, cameraX, cameraZ, openedAsset;
+const meshModes=[];
+const shiki={resource(options){assert.equal(options.bufferMesh,true);assert.equal(options.fastMesh,true);meshModes.push(options.indexMeshBands);return {};},beginMeshFrame(){
   if(beginError){const error=beginError;beginError=null;throw Object.assign(new Error(error),{code:error});}
 },commit(){framesCommitted++;}};
 const ayatsuri={modelOpen(asset){
@@ -83,6 +84,6 @@ assert.equal(openedAsset,'assets:/stackchan.aynm');assert(cameraX>homeX);
 hooks.suspend();hooks.resume();assert.equal(screen.sample,0);assert.equal(screen.line0,'STACKCHAN');
 key('accept');assert.equal(screen.sample,1);assert.equal(openedAsset,'assets:/stackchan.aynm');
 key('accept');key('up');key('accept');assert.equal(openedAsset,'assets:/cardputer-adv.aynm');
-assert.equal(mounts,1);assert.equal(resourceCount,1);
+assert.equal(mounts,1);assert.deepEqual(meshModes,[true,false,true]);
 hooks.stop();assert(inputClosed&&framesClosed);assert.equal(actorsClosed,modelOpens);assert.equal(modelsClosed,modelOpens);
 console.log('PASS: companion pages, both CAD models, 3D controls, BUSY/error recovery, suspend and source disposal');

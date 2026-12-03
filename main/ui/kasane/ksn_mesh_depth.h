@@ -25,4 +25,12 @@ bool ksn_mesh_render(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsi
  * single-color-per-vertex triangles. Other triangles use the exact path. */
 bool ksn_mesh_render_opaque_fast(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,
                                  float *scratch,unsigned rows);
+/* Caller-owned transient storage, sized by bytes() and aligned for uint32_t.
+ * False on build leaves the old strip renderer available. A render call is
+ * confined to one 8-row screen band and uses the same RGB565 and depth rules. */
+typedef struct ksn_mesh_band_index ksn_mesh_band_index;
+size_t ksn_mesh_band_index_bytes(void);
+bool ksn_mesh_band_index_build(ksn_mesh_band_index *,const ksn_mesh_snapshot *);
+bool ksn_mesh_band_index_render(const ksn_mesh_band_index *,uint16_t *pixels,
+                                unsigned y,unsigned height,float *scratch);
 #endif

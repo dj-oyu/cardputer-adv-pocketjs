@@ -1,8 +1,8 @@
 (function(){
 var art=pocket.kasane.resource('pets'),v=pocket.kasane.mount('companion'),p=pocket.pet;
-var pg=['CODEX','CLAUDE','ALARM','TIMER','AYATSURI 3D'],sample=null,mesh=null,sampleStatus='';
+var pg=['CODEX','CLAUDE','ALARM','TIMER','AYATSURI 3D'],sample=null,mesh=null,meshModel=-1,sampleStatus='';
 var models=[
-  {name:'CARDPUTER ADV',asset:'assets:/cardputer-adv.aynm',startYaw:15},
+  {name:'CARDPUTER ADV',asset:'assets:/cardputer-adv.aynm',startYaw:15,indexMeshBands:true},
   {name:'STACKCHAN',asset:'assets:/stackchan.aynm',startYaw:30}
 ],modelIndex=0;
 var wk=p.clock().wakeMinute,s={g:0,d:p.select(),e:wk<0?420:wk,m:5,x:''};
@@ -41,8 +41,13 @@ function openSample(){
     pocket.app.load('ayatsuri-sample');
     sample=openCompanionSample(shiki,models[modelIndex]);
   }catch(error){failSample('3D MODEL ERROR',error);return;}
-  try{if(!mesh)mesh=shiki.resource({maxSegments:1,spare:0,bufferMesh:true,fastMesh:true});}
-  catch(error){failSample('3D DRAW ERROR',error);}
+  try{
+    if(meshModel!==modelIndex){
+      mesh=shiki.resource({maxSegments:1,spare:0,bufferMesh:true,fastMesh:true,
+        indexMeshBands:models[modelIndex].indexMeshBands===true});
+      meshModel=modelIndex;
+    }
+  }catch(error){failSample('3D DRAW ERROR',error);}
 }
 function closeSample(){
   if(sample)sample.close();

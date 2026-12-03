@@ -142,6 +142,45 @@ static bool opaque_triangle(const co_vertex v[3],const gouraud_edge exact[3],dou
     return true;
 }
 
+static bool render_triangle(const co_vertex v[3],uint16_t *pixels,unsigned y,unsigned height,
+                            float *z,bool fast){
+    double area=((double)v[1].x-v[0].x)*((double)v[2].y-v[0].y)-((double)v[1].y-v[0].y)*((double)v[2].x-v[0].x);
+    if(!(area>1e-5))return false;
+    /* Match painter arithmetic exactly: division per weight can flip
+     * the authored mask sign at a material boundary. */
+    const double inverse=1/area;
+    int left=(int)ceil(fmin(v[0].x,fmin(v[1].x,v[2].x))),right=(int)floor(fmax(v[0].x,fmax(v[1].x,v[2].x)));
+    int top=(int)ceil(fmin(v[0].y,fmin(v[1].y,v[2].y))),bottom=(int)floor(fmax(v[0].y,fmax(v[1].y,v[2].y)));
+    if(left<0)left=0;
+    if(right>=KSN_PROC_W)right=KSN_PROC_W-1;
+    if(top<(int)y)top=(int)y;
+    if(bottom>=(int)(y+height))bottom=(int)(y+height)-1;
+    const gouraud_edge edge[3]={gouraud_make_edge(v+1,v+2),gouraud_make_edge(v+2,v),gouraud_make_edge(v,v+1)};
+    if(fast&&area>=.125&&v[0].color_a==v[0].color_b&&
+       v[1].color_a==v[1].color_b&&v[2].color_a==v[2].color_b){
+        return opaque_triangle(v,edge,inverse,left,top,right,bottom,y,pixels,z);
+    }
+    for(int yy=top;yy<=bottom;yy++)for(int x=left;x<=right;x++){
+        double w[3];bool inside=true;
+        for(unsigned k=0;k<3;k++){w[k]=gouraud_edge_value(edge+k,x,yy);if(w[k]<0||(w[k]==0&&!edge[k].closed))inside=false;}
+        if(!inside)continue;
+        for(unsigned k=0;k<3;k++)w[k]*=inverse;
+        const float depth=(float)(w[0]*v[0].depth+w[1]*v[1].depth+w[2]*v[2].depth);
+        if(!isfinite(depth))return false;
+        const unsigned at=(unsigned)(yy-(int)y)*KSN_PROC_W+(unsigned)x;
+        if(depth<=z[at])continue;
+        z[at]=depth;
+        const bool second=w[0]*v[0].mask+w[1]*v[1].mask+w[2]*v[2].mask>=0;
+        const uint16_t a=second?v[0].color_b:v[0].color_a,b=second?v[1].color_b:v[1].color_a,c=second?v[2].color_b:v[2].color_a;
+        const float cw[3]={(float)w[0],(float)w[1],(float)w[2]};
+        const unsigned red=(unsigned)lroundf(fmaxf(0,fminf(31,cw[0]*(a>>11)+cw[1]*(b>>11)+cw[2]*(c>>11)))),
+            green=(unsigned)lroundf(fmaxf(0,fminf(63,cw[0]*((a>>5)&63)+cw[1]*((b>>5)&63)+cw[2]*((c>>5)&63)))),
+            blue=(unsigned)lroundf(fmaxf(0,fminf(31,cw[0]*(a&31)+cw[1]*(b&31)+cw[2]*(c&31))));
+        pixels[at]=(uint16_t)((red<<11)|(green<<5)|blue);
+    }
+    return true;
+}
+
 static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *z,bool fast){
     for(unsigned j=0;j<height*KSN_PROC_W;j++)z[j]=-INFINITY;
     size_t offset=0;
@@ -157,41 +196,7 @@ static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigne
                 if((v[0].y<first&&v[1].y<first&&v[2].y<first)||
                    (v[0].y>last&&v[1].y>last&&v[2].y>last))continue;
             }
-            double area=((double)v[1].x-v[0].x)*((double)v[2].y-v[0].y)-((double)v[1].y-v[0].y)*((double)v[2].x-v[0].x);
-            if(!(area>1e-5))return false;
-            /* Match painter arithmetic exactly: division per weight can flip
-             * the authored mask sign at a material boundary. */
-            const double inverse=1/area;
-            int left=(int)ceil(fmin(v[0].x,fmin(v[1].x,v[2].x))),right=(int)floor(fmax(v[0].x,fmax(v[1].x,v[2].x)));
-            int top=(int)ceil(fmin(v[0].y,fmin(v[1].y,v[2].y))),bottom=(int)floor(fmax(v[0].y,fmax(v[1].y,v[2].y)));
-            if(left<0)left=0;
-            if(right>=KSN_PROC_W)right=KSN_PROC_W-1;
-            if(top<(int)y)top=(int)y;
-            if(bottom>=(int)(y+height))bottom=(int)(y+height)-1;
-            const gouraud_edge edge[3]={gouraud_make_edge(v+1,v+2),gouraud_make_edge(v+2,v),gouraud_make_edge(v,v+1)};
-            if(fast&&area>=.125&&v[0].color_a==v[0].color_b&&
-               v[1].color_a==v[1].color_b&&v[2].color_a==v[2].color_b){
-                if(!opaque_triangle(v,edge,inverse,left,top,right,bottom,y,pixels,z))return false;
-                continue;
-            }
-            for(int yy=top;yy<=bottom;yy++)for(int x=left;x<=right;x++){
-                double w[3];bool inside=true;
-                for(unsigned k=0;k<3;k++){w[k]=gouraud_edge_value(edge+k,x,yy);if(w[k]<0||(w[k]==0&&!edge[k].closed))inside=false;}
-                if(!inside)continue;
-                for(unsigned k=0;k<3;k++)w[k]*=inverse;
-                const float depth=(float)(w[0]*v[0].depth+w[1]*v[1].depth+w[2]*v[2].depth);
-                if(!isfinite(depth))return false;
-                const unsigned at=(unsigned)(yy-(int)y)*KSN_PROC_W+(unsigned)x;
-                if(depth<=z[at])continue;
-                z[at]=depth;
-                const bool second=w[0]*v[0].mask+w[1]*v[1].mask+w[2]*v[2].mask>=0;
-                const uint16_t a=second?v[0].color_b:v[0].color_a,b=second?v[1].color_b:v[1].color_a,c=second?v[2].color_b:v[2].color_a;
-                const float cw[3]={(float)w[0],(float)w[1],(float)w[2]};
-                const unsigned red=(unsigned)lroundf(fmaxf(0,fminf(31,cw[0]*(a>>11)+cw[1]*(b>>11)+cw[2]*(c>>11)))),
-                    green=(unsigned)lroundf(fmaxf(0,fminf(63,cw[0]*((a>>5)&63)+cw[1]*((b>>5)&63)+cw[2]*((c>>5)&63)))),
-                    blue=(unsigned)lroundf(fmaxf(0,fminf(31,cw[0]*(a&31)+cw[1]*(b&31)+cw[2]*(c&31))));
-                pixels[at]=(uint16_t)((red<<11)|(green<<5)|blue);
-            }
+            if(!render_triangle(v,pixels,y,height,z,fast))return false;
         }
         offset+=view.size;
     }
@@ -208,4 +213,89 @@ bool ksn_mesh_render(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsi
 }
 bool ksn_mesh_render_opaque_fast(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigned height,float *scratch,unsigned rows){
     return render(s,pixels,y,height,scratch,rows,true);
+}
+
+/* Small, transient index for a buffered frame. Packet and face order are
+ * retained so ties still select the first submitted face. */
+enum {
+    MESH_INDEX_VERTICES=320,
+    MESH_INDEX_FACES=272,
+    MESH_INDEX_ROWS=8,
+    MESH_INDEX_BANDS=(KSN_PROC_H+MESH_INDEX_ROWS-1)/MESH_INDEX_ROWS,
+    MESH_INDEX_WORDS=(MESH_INDEX_FACES+31)/32
+};
+typedef struct { co_vertex front; uint16_t back[2]; } mesh_index_vertex;
+typedef struct { uint16_t vertices[3]; bool back; } mesh_index_face;
+struct ksn_mesh_band_index {
+    mesh_index_vertex vertices[MESH_INDEX_VERTICES];
+    mesh_index_face faces[MESH_INDEX_FACES];
+    uint32_t bands[MESH_INDEX_BANDS][MESH_INDEX_WORDS];
+    unsigned words;
+};
+
+size_t ksn_mesh_band_index_bytes(void){
+    return sizeof(ksn_mesh_band_index);
+}
+
+bool ksn_mesh_band_index_build(ksn_mesh_band_index *index,const ksn_mesh_snapshot *mesh){
+    if(!index||!mesh||!mesh->enabled)return false;
+    memset(index->bands,0,sizeof index->bands);
+    index->words=0;
+    unsigned vertex_count=0,face_count=0;
+    for(size_t offset=0;offset<mesh->packets.size;){
+        co_view view;
+        if(!co_read(mesh->packets.data+offset,mesh->packets.size-offset,&view)||
+           view.vertex_count>MESH_INDEX_VERTICES-vertex_count||
+           view.triangle_count>MESH_INDEX_FACES-face_count)return false;
+        for(unsigned i=0;i<view.vertex_count;i++){
+            mesh_index_vertex *v=&index->vertices[vertex_count+i];
+            if(!co_vertex_at(&view,i,&v->front))return false;
+            if(view.mode==2){
+                co_vertex back;
+                if(!co_vertex_at_side(&view,i,true,&back))return false;
+                v->back[0]=back.color_a;v->back[1]=back.color_b;
+            }
+        }
+        for(unsigned i=0;i<view.triangle_count;i++){
+            uint8_t vertices[3];
+            mesh_index_face *face=&index->faces[face_count];
+            bool back;
+            if(!co_triangle_at(&view,i,vertices)||!co_triangle_side(&view,i,&back))return false;
+            const unsigned a=vertex_count+vertices[0],b=vertex_count+vertices[1],c=vertex_count+vertices[2];
+            *face=(mesh_index_face){{a,b,c},back};
+            const float ya=index->vertices[a].front.y,yb=index->vertices[b].front.y,yc=index->vertices[c].front.y;
+            const int top=(int)fmaxf(0,ceilf(fminf(ya,fminf(yb,yc))));
+            const int bottom=(int)fminf(KSN_PROC_H-1,floorf(fmaxf(ya,fmaxf(yb,yc))));
+            if(top<=bottom){
+                for(unsigned band=top/MESH_INDEX_ROWS;band<=(unsigned)bottom/MESH_INDEX_ROWS;band++)
+                    index->bands[band][face_count/32]|=UINT32_C(1)<<(face_count%32);
+            }
+            face_count++;
+        }
+        vertex_count+=view.vertex_count;
+        offset+=view.size;
+    }
+    index->words=(face_count+31)/32;
+    return true;
+}
+
+bool ksn_mesh_band_index_render(const ksn_mesh_band_index *index,uint16_t *pixels,
+                                unsigned y,unsigned height,float *scratch){
+    if(!index||!pixels||!scratch||y>=KSN_PROC_H||!height||height>KSN_PROC_H-y||
+       height>MESH_INDEX_ROWS-y%MESH_INDEX_ROWS)return false;
+    for(unsigned j=0;j<height*KSN_PROC_W;j++)scratch[j]=-INFINITY;
+    const uint32_t *band=index->bands[y/MESH_INDEX_ROWS];
+    for(unsigned word=0;word<index->words;word++){
+        for(uint32_t bits=band[word];bits;bits&=bits-1){
+            const mesh_index_face *face=&index->faces[word*32+(unsigned)__builtin_ctz(bits)];
+            co_vertex v[3];
+            for(unsigned j=0;j<3;j++){
+                const mesh_index_vertex *vertex=&index->vertices[face->vertices[j]];
+                v[j]=vertex->front;
+                if(face->back){v[j].color_a=vertex->back[0];v[j].color_b=vertex->back[1];}
+            }
+            if(!render_triangle(v,pixels,y,height,scratch,true))return false;
+        }
+    }
+    return true;
 }
