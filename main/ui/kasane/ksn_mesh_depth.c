@@ -77,6 +77,22 @@ static inline bool opaque_inside(float value,const opaque_edge *edge,const goura
     return w>0||(w==0&&exact->closed);
 }
 
+/* The approximate crossing only proposes a bound. Check the skipped side
+ * with the same monotone edge expression and guard used by opaque_inside. */
+static inline void clip_edge_run(const opaque_edge *edge,float row,float reciprocal,int *lo,int *hi){
+    if(*lo>*hi)return;
+    const float crossing=(-edge->error-row)*reciprocal;
+    if(edge->a>0&&crossing>(float)*lo+1){
+        const int probe=crossing>(float)*hi+1?*hi:(int)crossing-1;
+        if(edge->a*probe+row < -edge->error)*lo=probe+1;
+    }else if(edge->a<0&&crossing<(float)*hi-1){
+        const int probe=crossing<(float)*lo-1?*lo:(int)ceilf(crossing)+1;
+        if(probe<=*hi&&edge->a*probe+row < -edge->error)*hi=probe-1;
+    }else if(edge->a==0&&row < -edge->error){
+        *lo=*hi+1;
+    }
+}
+
 static inline unsigned opaque_channel(float value,unsigned maximum){
     if(value<=0)return 0;
     if(value>=(float)maximum)return maximum;
@@ -86,7 +102,8 @@ static inline unsigned opaque_channel(float value,unsigned maximum){
 /* CAD faces use one shade per vertex. Keep the shared-edge rule from the
  * exact path and use hardware float for the work away from edge boundaries. */
 static bool opaque_triangle(const co_vertex v[3],const gouraud_edge exact[3],double inverse,
-                            int left,int top,int right,int bottom,unsigned y,uint16_t *pixels,float *z){
+                            int left,int top,int right,int bottom,unsigned y,uint16_t *pixels,float *z,
+                            bool indexed_fill){
     opaque_edge e[3];
     float r[3],g[3],b[3];
     double depth_a=0,depth_b=0,depth_c=0;
@@ -106,13 +123,24 @@ static bool opaque_triangle(const co_vertex v[3],const gouraud_edge exact[3],dou
         depth_c+=exact[i].c*weighted_depth;
     }
     const float scale=(float)inverse;
+    /* For narrow rows the bound calculation costs more than scanning. */
+    const bool clip=indexed_fill&&right-left>=12;
+    float reciprocal[3]={0};
+    if(clip)for(unsigned i=0;i<3;i++)if(e[i].a!=0)reciprocal[i]=1/e[i].a;
+    const bool flat=indexed_fill&&v[0].color_a==v[1].color_a&&v[0].color_a==v[2].color_a;
     const float depth_guard=1e-6f+8*FLT_EPSILON*
         fmaxf(fabsf(v[0].depth),fmaxf(fabsf(v[1].depth),fabsf(v[2].depth)));
     for(int yy=top;yy<=bottom;yy++){
         const float row0=e[0].b*yy+e[0].c,row1=e[1].b*yy+e[1].c,row2=e[2].b*yy+e[2].c;
         const double depth_row=depth_b*yy+depth_c;
         const unsigned base=(unsigned)(yy-(int)y)*KSN_PROC_W;
-        for(int x=left;x<=right;x++){
+        int lo=left,hi=right;
+        if(clip){
+            clip_edge_run(e,row0,reciprocal[0],&lo,&hi);
+            clip_edge_run(e+1,row1,reciprocal[1],&lo,&hi);
+            clip_edge_run(e+2,row2,reciprocal[2],&lo,&hi);
+        }
+        for(int x=lo;x<=hi;x++){
             float w0=e[0].a*x+row0;
             if(!opaque_inside(w0,e,exact,x,yy))continue;
             float w1=e[1].a*x+row1;
@@ -133,6 +161,13 @@ static bool opaque_triangle(const co_vertex v[3],const gouraud_edge exact[3],dou
             if(depth<=z[at])continue;
             z[at]=depth;
             w0*=scale;w1*=scale;w2*=scale;
+            /* 63 is the largest RGB565 channel. The sum error contributes
+             * less than .252 of one step and the absolute sum bounds the
+             * remaining multiply/add rounding well below half a step. */
+            if(flat&&fabsf(w0+w1+w2-1)<.004f&&fabsf(w0)+fabsf(w1)+fabsf(w2)<2){
+                pixels[at]=v[0].color_a;
+                continue;
+            }
             const unsigned red=opaque_channel(w0*r[0]+w1*r[1]+w2*r[2],31);
             const unsigned green=opaque_channel(w0*g[0]+w1*g[1]+w2*g[2],63);
             const unsigned blue=opaque_channel(w0*b[0]+w1*b[1]+w2*b[2],31);
@@ -143,7 +178,7 @@ static bool opaque_triangle(const co_vertex v[3],const gouraud_edge exact[3],dou
 }
 
 static bool render_triangle(const co_vertex v[3],uint16_t *pixels,unsigned y,unsigned height,
-                            float *z,bool fast){
+                            float *z,bool fast,bool indexed_fill){
     double area=((double)v[1].x-v[0].x)*((double)v[2].y-v[0].y)-((double)v[1].y-v[0].y)*((double)v[2].x-v[0].x);
     if(!(area>1e-5))return false;
     /* Match painter arithmetic exactly: division per weight can flip
@@ -158,7 +193,7 @@ static bool render_triangle(const co_vertex v[3],uint16_t *pixels,unsigned y,uns
     const gouraud_edge edge[3]={gouraud_make_edge(v+1,v+2),gouraud_make_edge(v+2,v),gouraud_make_edge(v,v+1)};
     if(fast&&area>=.125&&v[0].color_a==v[0].color_b&&
        v[1].color_a==v[1].color_b&&v[2].color_a==v[2].color_b){
-        return opaque_triangle(v,edge,inverse,left,top,right,bottom,y,pixels,z);
+        return opaque_triangle(v,edge,inverse,left,top,right,bottom,y,pixels,z,indexed_fill);
     }
     for(int yy=top;yy<=bottom;yy++)for(int x=left;x<=right;x++){
         double w[3];bool inside=true;
@@ -196,7 +231,7 @@ static bool strip(const ksn_mesh_snapshot *s,uint16_t *pixels,unsigned y,unsigne
                 if((v[0].y<first&&v[1].y<first&&v[2].y<first)||
                    (v[0].y>last&&v[1].y>last&&v[2].y>last))continue;
             }
-            if(!render_triangle(v,pixels,y,height,z,fast))return false;
+            if(!render_triangle(v,pixels,y,height,z,fast,false))return false;
         }
         offset+=view.size;
     }
@@ -294,7 +329,7 @@ bool ksn_mesh_band_index_render(const ksn_mesh_band_index *index,uint16_t *pixel
                 v[j]=vertex->front;
                 if(face->back){v[j].color_a=vertex->back[0];v[j].color_b=vertex->back[1];}
             }
-            if(!render_triangle(v,pixels,y,height,scratch,true))return false;
+            if(!render_triangle(v,pixels,y,height,scratch,true,true))return false;
         }
     }
     return true;

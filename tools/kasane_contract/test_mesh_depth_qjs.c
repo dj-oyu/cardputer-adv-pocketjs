@@ -101,6 +101,24 @@ static void direct(void){
  s.packets.size=0;s.packets.packets=0;s.work=0;
  REQUIRE(ksn_mesh_append(&s,&blue,a,2)&&ksn_mesh_append(&s,&red,a,1));
  memset(actual,0,sizeof actual);REQUIRE(ksn_mesh_render(&s,actual,0,135,one,1)&&actual[12*240+12]==31);
+ /* Off-screen vertices, a nearly horizontal edge and a shared diagonal
+  * exercise row clipping with both constant and interpolated RGB565. */
+ red.vertices[0]=(ksn_proc_gouraud_vertex){-8,10.25f,-1,63488,63488};
+ red.vertices[1]=(ksn_proc_gouraud_vertex){230.25f,11.75f,-1,63488,63488};
+ red.vertices[2]=(ksn_proc_gouraud_vertex){243.75f,134.5f,-1,63488,63488};
+ blue.vertices[0]=red.vertices[0];
+ blue.vertices[1]=red.vertices[2];
+ blue.vertices[2]=(ksn_proc_gouraud_vertex){-4,134.75f,-1,31,31};
+ s.packets.size=0;s.packets.packets=0;s.work=0;
+ REQUIRE(ksn_mesh_append(&s,&red,a,1)&&ksn_mesh_append(&s,&blue,a,2));
+ memset(expected,0,sizeof expected);memset(actual,0,sizeof actual);
+ REQUIRE(ksn_mesh_render_opaque_fast(&s,expected,0,135,eight,8));
+ index=malloc(ksn_mesh_band_index_bytes());
+ REQUIRE(index&&ksn_mesh_band_index_build(index,&s));
+ for(unsigned y=0;y<135;y+=8)
+  REQUIRE(ksn_mesh_band_index_render(index,actual+y*240,y,y+8<=135?8:135-y,eight));
+ REQUIRE(!memcmp(actual,expected,sizeof actual));
+ free(index);
  puts("MESH_DEPTH_RENDER_PASS crossing row1_row8 finite holes immutable_append");
 }
 static size_t sided_actor(JSContext *ctx,const char *name){
