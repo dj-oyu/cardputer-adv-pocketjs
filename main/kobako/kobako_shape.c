@@ -1,12 +1,18 @@
 #include "kobako_shape.h"
 #include "kobako_api.h"
 #include "kobako_shiki_frame.h"
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#include "kobako_fs.h"
+#include "kobako_ayatsuri_track.h"
+#endif
 #include "ayatsuri/ayatsuri_transform.h"
 #include "ayatsuri/ayatsuri_visibility.h"
 #include "ayatsuri/ayatsuri_shade.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* kobako.shapes: flat vector drawing into the procedural frame being built,
@@ -244,7 +250,13 @@ static esp_err_t ayatsuri_namespace_fill(JSContext *ctx,JSValueConst ns,void *un
     static const JSCFunctionListEntry methods[]={JS_CFUNC_DEF("compose",3,js_ayatsuri_compose),
         JS_CFUNC_DEF("composeNode",2,js_ayatsuri_compose_node),
         JS_CFUNC_DEF("selectVisible",6,js_ayatsuri_select_visible),
-        JS_CFUNC_DEF("modelOpen",1,js_ayatsuri_model_open)};
+        JS_CFUNC_DEF("modelOpen",1,js_ayatsuri_model_open),
+#ifdef ESP_PLATFORM
+        JS_CFUNC_DEF("trackOpen",1,kobako_ayatsuri_track_open),
+        JS_CFUNC_DEF("trackFrame",1,kobako_ayatsuri_track_frame),
+        JS_CFUNC_DEF("trackClose",0,kobako_ayatsuri_track_close),
+#endif
+    };
     return JS_SetPropertyFunctionList(ctx,ns,methods,sizeof methods/sizeof methods[0])<0?ESP_ERR_NO_MEM:ESP_OK;
 }
 /* shade(normals, albedo, thickness, lighting, material, output[,from[,count]])

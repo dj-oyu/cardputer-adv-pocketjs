@@ -10,6 +10,7 @@ static inline bool disp_busy(void) { return false; }
 #include "kobako_grid.h"
 #include "kobako_video.h"
 #include "kobako_pixel.h"
+#include "kobako_ayatsuri_track.h"
 #include "ui/kasane/ksn_shiki_frame.h"
 #ifdef KASANE_PROC_JS_DIAGNOSTIC
 #include "esp_log.h"
@@ -119,7 +120,7 @@ typedef struct {
     struct {const kobako_app_image_asset *asset;ksn_resource resource;} images[4];
     ksn_resource proc_resource[2];
     ksn_resource video_resource;
-    ksn_resource pixel_resource;
+    ksn_resource pixel_resource,track_resource;
     ksn_resource grid_resources[KOBAKO_GRID_MAX_SLOTS];
     uint16_t grid_width[KOBAKO_GRID_MAX_SLOTS],grid_height[KOBAKO_GRID_MAX_SLOTS];
     ksn_resource notice_resource;
@@ -892,6 +893,7 @@ bool kobako_kasane_reset(void) {
     kobako_grid_reset();
     kobako_video_reset();
     kobako_pixel_reset();
+    kobako_ayatsuri_track_reset();
     if(provider)provider->destroy(provider_state);
     if(schema)free(schema_external_state(schema));
     if(schema)free(schema->owned_asset);

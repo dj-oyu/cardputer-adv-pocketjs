@@ -16,6 +16,8 @@
  * borrowed typed arrays in, RGB565 sample colours out, no frame required.
  * Not part of the common API: app_session.c installs it only into a session
  * whose manifest names kasane.shapes, as it does kobako.derby. */
+/* Release the optional Ayatsuri mesh palette before checking dormancy RAM. */
+void kobako_ayatsuri_release_palette(void);
 esp_err_t kobako_shape_install(JSContext *ctx, void *unused);
 /* The namespace's functions on ns; what install's lazy builder runs. The host
  * harnesses call it directly. */

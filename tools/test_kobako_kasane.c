@@ -345,19 +345,18 @@ static void app_presenter_tests(void){
     check(run("bridgeView.set({info:'HOST READY'})")&&kobako_kasane_has_submission(),
           "bridge reveals an empty slot after an asynchronous event");
     kobako_kasane_reset();
-    check(run("globalThis.companionArt=kasane.resource('pets');"
-              "globalThis.companionView=kasane.mount('companion');"
-              "companionView.set({resource:companionArt,variant:3,head:'< CODEX >',line0:'PC CONNECTED',"
-              "foot:'UP/DOWN PET',hint:'ESC HOME'});"),
-          "companion mounts a native pet image and text layout");
+    check(run("globalThis.companionView=kasane.mount('companion');"
+              "companionView.set({petLive:false,head:'< CODEX >',line0:'PC CONNECTED',"
+              "foot:'UP/DOWN REACT',hint:'ESC HOME'});"),
+          "Companion mounts its text before the 3D character is ready");
     check(present(&stats)==KSN_OK,"companion first frame presents");
     check(kobako_kasane_presenter_step(&blocked)==KSN_OK&&!blocked,
           "companion presenter acknowledges the frame");
-    check(run("try{companionView.set({variant:12,head:'BAD'});throw Error('accepted')}"
+    check(run("try{companionView.set({petLive:'yes',head:'BAD'});throw Error('accepted')}"
               "catch(e){if(e.message==='accepted')throw e}"),
-          "out-of-range image variant is rejected before changing any slot");
-    check(run("companionView.set({variant:4})")&&kobako_kasane_has_submission(),
-          "companion pet selection patches the registered image after invalid set");
+          "invalid 3D image visibility is rejected before changing any slot");
+    check(run("companionView.set({head:'< CLAUDE >'})")&&kobako_kasane_has_submission(),
+          "Companion page text can change after an invalid visibility update");
     kobako_kasane_reset();
     check(run("globalThis.petArt=kasane.resource('pets');"),
           "pet image resource is registered before the presenter allocation");

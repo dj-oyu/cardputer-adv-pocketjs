@@ -1,4 +1,6 @@
 /* Separate opt-in TU. The ordinary model TU and ABI stay unchanged. */
+#define ayatsuri_model_palette_bytes stream_internal_ayatsuri_model_palette_bytes
+#define ayatsuri_model_evaluate_cached stream_internal_ayatsuri_model_evaluate_cached
 #include "ayatsuri_model_stream_candidate.h"
 #ifndef AYATSURI_MODEL_EXPERIMENTAL_PROVIDER
 #define AYATSURI_MODEL_EXPERIMENTAL_PROVIDER
@@ -21,6 +23,8 @@
 #define ayatsuri_model_instance_sided_mesh_view stream_internal_ayatsuri_model_instance_sided_mesh_view
 #define ayatsuri_model_candidate_evaluate_provider stream_internal_ayatsuri_model_candidate_evaluate_provider
 #include "ayatsuri_model.c"
+#undef ayatsuri_model_palette_bytes
+#undef ayatsuri_model_evaluate_cached
 #undef ayatsuri_model_open
 #undef ayatsuri_model_open_provider
 #undef ayatsuri_model_find_node

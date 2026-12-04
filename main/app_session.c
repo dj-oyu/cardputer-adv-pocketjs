@@ -1518,6 +1518,8 @@ esp_err_t app_suspend(void) {
     // A release may have posted a completion (a picker going back); it is
     // settled now, not left to fire into a sleeping guest.
     if(!settle_all(esp_timer_get_time()+APP_SUSPEND_SETTLE_US)) return ESP_ERR_TIMEOUT;
+    kobako_ayatsuri_release_palette();
+    kobako_proc_release_mesh_scratch();
     esp_err_t err=kobako_guest_set_dormant(guest,true);
     if(err!=ESP_OK) {
         ESP_LOGW("app","APP_SUSPEND_REFUSED dormant %s",esp_err_to_name(err));

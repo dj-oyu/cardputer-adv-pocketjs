@@ -47,6 +47,7 @@ void kobako_shiki_turn_take(kobako_shiki_turn *out);
 void kobako_shiki_turn_peek(kobako_shiki_turn *out);
 uint32_t kobako_cycles(void);
 void kobako_proc_end_turn(void);
+void kobako_proc_release_mesh_scratch(void);
 /* One draw for a native caller (kobako_derby.c): a Shiki handle and its
  * inputs as numbers, with shiki.draw()'s checks and KobakoError. Returns
  * JS_UNDEFINED or JS_EXCEPTION. */
@@ -73,7 +74,7 @@ extern bool kobako_proc_hook_dry;
  * caller rolls back to the mark so the candidate keeps no part of the call.
  * Each returns JS_UNDEFINED or JS_EXCEPTION. */
 typedef struct { uint16_t count,raster; uint8_t ext,surface; size_t depth_bytes; unsigned depth_packets; uint32_t depth_work; } kobako_proc_mark;
-typedef struct {size_t candidate,committed,workspace,metadata;} kobako_proc_mesh_bytes;
+typedef struct {size_t candidate,committed,workspace,metadata,staged;} kobako_proc_mesh_bytes;
 /* Explicit payload/metadata accounting; allocator overhead, guest/model and
  * legacy frame/workspaces are separate. Does not claim physical RAM fitness. */
 void kobako_proc_mesh_memory(kobako_proc_mesh_bytes *out);

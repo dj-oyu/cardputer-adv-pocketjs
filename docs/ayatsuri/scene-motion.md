@@ -20,7 +20,9 @@ motion ../lib/ayatsuri_motion.js
 appは `display.kasane`、`kasane.shiki`、`kasane.shapes` の通常のcapabilityを必要とする。
 `kobako.app.load('native-scene')` と `kobako.app.load('motion')` をsetup中に一度ずつ
 呼び、app所有の検証済みAYNM ArrayBufferを使う。任意ファイルの読込み・認可を
-libraryが代行する機能ではない。
+libraryが代行する機能ではない。実機の `modelOpen()` はファームウェア同梱の
+`assets:/` パスも受け取り、フラッシュ上のAYNMをコピーせず開く。
+入力が `ArrayBuffer` の場合、Modelはその内容をコピーして保持する。
 
 ```js
 kobako.app.load('native-scene');

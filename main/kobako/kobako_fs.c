@@ -661,6 +661,23 @@ extern const char asset_hello_start[] asm("_binary_main_js_start");
 extern const char asset_hello_end[]   asm("_binary_main_js_end");
 extern const char asset_imucal_start[] asm("_binary_imucal_js_start");
 extern const char asset_imucal_end[]   asm("_binary_imucal_js_end");
+#ifdef KOBAKO_COMPANION_ASSETS
+extern const char asset_cardputer_start[] asm("_binary_cardputer_adv_aynm_start");
+extern const char asset_cardputer_end[]   asm("_binary_cardputer_adv_aynm_end");
+extern const char asset_stackchan_start[] asm("_binary_stackchan_aynm_start");
+extern const char asset_stackchan_end[]   asm("_binary_stackchan_aynm_end");
+extern const char asset_companion_owl_start[] asm("_binary_companion_owl_aytrack_start");
+extern const char asset_companion_owl_end[]   asm("_binary_companion_owl_aytrack_end");
+extern const char asset_companion_robot_start[] asm("_binary_companion_robot_aytrack_start");
+extern const char asset_companion_robot_end[]   asm("_binary_companion_robot_aytrack_end");
+extern const char asset_companion_cloud_start[] asm("_binary_companion_cloud_aytrack_start");
+extern const char asset_companion_cloud_end[]   asm("_binary_companion_cloud_aytrack_end");
+extern const char asset_companion_human_start[] asm("_binary_companion_human_aytrack_start");
+extern const char asset_companion_human_end[]   asm("_binary_companion_human_aytrack_end");
+
+extern const char asset_companion_fox_start[] asm("_binary_companion_fox_aytrack_start");
+extern const char asset_companion_fox_end[]   asm("_binary_companion_fox_aytrack_end");
+#endif
 
 // `text` is not decoration: EMBED_TXTFILES appends a NUL and EMBED_FILES does
 // not, and asset_size() has to know which. It is recorded per row rather than
@@ -670,6 +687,15 @@ typedef struct { const char *name; const char *start, *end; bool text; } fs_asse
 static const fs_asset_t ASSETS[]={
     {"hello.js",  asset_hello_start,  asset_hello_end,  true},
     {"imucal.js", asset_imucal_start, asset_imucal_end, true},
+#ifdef KOBAKO_COMPANION_ASSETS
+    {"cardputer-adv.aynm", asset_cardputer_start, asset_cardputer_end, false},
+    {"stackchan.aynm", asset_stackchan_start, asset_stackchan_end, false},
+    {"companion-owl.aytrack", asset_companion_owl_start, asset_companion_owl_end, false},
+    {"companion-robot.aytrack", asset_companion_robot_start, asset_companion_robot_end, false},
+    {"companion-cloud.aytrack", asset_companion_cloud_start, asset_companion_cloud_end, false},
+    {"companion-human.aytrack", asset_companion_human_start, asset_companion_human_end, false},
+    {"companion-fox.aytrack", asset_companion_fox_start, asset_companion_fox_end, false},
+#endif
     // chime.wav/chime.pok/tone.pok and the three test-*.mp3 fixtures that used
     // to live here were the dev/test rows for apps/streamplay, apps/opusplay,
     // apps/opusfit and apps/mp3play -- all four apps and their assets were
@@ -696,6 +722,17 @@ static uint32_t asset_size(int i) {
     // binary asset by one byte for as long as nobody looked at the end of one.
     if(!ASSETS[i].text) return (uint32_t)n;
     return n?(uint32_t)(n-1):0;
+}
+
+const char *kobako_fs_asset_view(const char *path,size_t len,const uint8_t **data,size_t *bytes) {
+    fs_path_t p;
+    if(path_parse(path,len,&p)||p.volume!=VOL_ASSETS||!p.depth)
+        return KOBAKO_ERR_INVALID_ARGUMENT;
+    int i=asset_find(&p);
+    if(i<0) return KOBAKO_ERR_NOT_FOUND;
+    *data=(const uint8_t *)ASSETS[i].start;
+    *bytes=asset_size(i);
+    return NULL;
 }
 
 // ------------------------------------------------------------- the clock

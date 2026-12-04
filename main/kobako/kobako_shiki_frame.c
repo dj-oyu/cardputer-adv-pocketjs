@@ -32,6 +32,7 @@ static inline bool disp_busy(void) { return false; }
 #include "proc_band_hash.h"
 #ifdef ESP_PLATFORM
 #include "esp_cpu.h"
+#include "esp_log.h"
 #if defined(KSN_MESH_PREPARED_PROTOTYPE) || defined(KSN_MESH_Q7_CERTIFIED_PROTOTYPE)
 #include "esp_heap_caps.h"
 #endif
@@ -202,11 +203,21 @@ typedef struct {
     uint16_t max_segments; /* 0 = KSN_PROC_SEGMENTS (no option) */
     uint16_t spare;        /* entries past max_segments, when spare_set */
     bool spare_set;        /* false: as many again as max_segments */
+    bool buffer_mesh;      /* rasterize a new mesh before the first LCD write */
+    bool fast_mesh;        /* opt into float interpolation for opaque CAD */
+    bool skip_mesh_band_index; /* explicit opt-out of the automatic index */
+    bool buffer_due;       /* the current geometry is still awaiting its first image read */
 } proc_surface;
 static proc_surface surfaces[PROC_SURFACES];
 /* Native heap, separately accounted from guest and Shiki heaps. */
 static float *depth_workspace;
 static unsigned depth_rows;
+static struct {
+    uint16_t *pixels;
+    ksn_rect bounds;
+    size_t bytes;
+    bool reported,used;
+} mesh_image;
 #ifdef KSN_MESH_Q7_CERTIFIED_PROTOTYPE
 /* Shared by the same serialized renderer as depth_workspace, never a DMA loan. */
 static uint8_t *q7_owner_workspace;
@@ -252,7 +263,8 @@ static void *depth_snapshot_calloc(size_t bytes,size_t alignment){
 #endif
 void kobako_proc_mesh_memory(kobako_proc_mesh_bytes *out){
     if(!out)return;
-    *out=(kobako_proc_mesh_bytes){.workspace=depth_rows*KSN_PROC_W*sizeof(float),.metadata=sizeof(ksn_mesh_snapshot)*2*PROC_SURFACES+sizeof depth_workspace+sizeof depth_rows};
+    *out=(kobako_proc_mesh_bytes){.workspace=depth_workspace?depth_rows*KSN_PROC_W*sizeof(float):0,.metadata=sizeof(ksn_mesh_snapshot)*2*PROC_SURFACES+sizeof depth_workspace+sizeof depth_rows};
+    out->staged=mesh_image.bytes;
 #ifdef KSN_MESH_Q7_CERTIFIED_PROTOTYPE
     if(q7_owner_workspace)out->workspace+=KSN_PROC_W*8;
     out->metadata+=sizeof q7_owner_workspace+sizeof q7_backend_stats;
@@ -794,7 +806,7 @@ static bool render_painter_rows(const proc_surface *surface,const ksn_proc_frame
 }
 /* Depth snapshots use their own bounded workspace for any strip height. */
 static bool render_rows(const proc_surface *surface,const ksn_proc_frame *frame,
-                        uint16_t *pixels,int y,int rows){
+                        uint16_t *pixels,int y,int rows,const ksn_mesh_band_index *band_index){
     if(!render_painter_rows(surface,frame,pixels,y,rows))return false;
     /* One buffer: every frame a present draws is the front one, whose
      * depth merge() moved to depth_committed. */
@@ -810,7 +822,101 @@ static bool render_rows(const proc_surface *surface,const ksn_proc_frame *frame,
     if(mesh->enabled&&prepared&&prepared->valid)
         return ksn_mesh_prepared_render(prepared,pixels,y,rows,depth_workspace,depth_rows);
 #endif
-    return !mesh->enabled||ksn_mesh_render(mesh,pixels,y,rows,depth_workspace,depth_rows);
+    if(!mesh->enabled)return true;
+    if(band_index)return ksn_mesh_band_index_render(band_index,pixels,y,rows,depth_workspace);
+    if(surface->fast_mesh)return ksn_mesh_render_opaque_fast(mesh,pixels,y,rows,depth_workspace,depth_rows);
+    return ksn_mesh_render(mesh,pixels,y,rows,depth_workspace,depth_rows);
+}
+
+static bool mesh_image_bounds(const ksn_mesh_snapshot *mesh,ksn_rect *bounds){
+    float left=KSN_PROC_W,top=KSN_PROC_H,right=0,bottom=0;
+    for(size_t offset=0;offset<mesh->packets.size;){
+        co_view packet;
+        if(!co_read(mesh->packets.data+offset,mesh->packets.size-offset,&packet))return false;
+        for(unsigned i=0;i<packet.vertex_count;i++){
+            co_vertex v;
+            if(!co_vertex_at(&packet,i,&v))return false;
+            left=fminf(left,v.x);top=fminf(top,v.y);
+            right=fmaxf(right,v.x);bottom=fmaxf(bottom,v.y);
+        }
+        offset+=packet.size;
+    }
+    *bounds=(ksn_rect){
+        .x0=(int16_t)fmaxf(0,floorf(left)),.y0=(int16_t)fmaxf(0,floorf(top)),
+        .x1=(int16_t)fminf(KSN_PROC_W,ceilf(right)+1),.y1=(int16_t)fminf(KSN_PROC_H,ceilf(bottom)+1)};
+    return bounds->x0<bounds->x1&&bounds->y0<bounds->y1;
+}
+
+static void mesh_image_drop(void){
+    free(mesh_image.pixels);
+    mesh_image.pixels=NULL;
+    mesh_image.bytes=0;
+    mesh_image.used=false;
+}
+
+static void mesh_image_finish(ksn_result result){
+    if(result==KSN_OK&&mesh_image.used)surfaces[0].buffer_due=false;
+    mesh_image_drop();
+}
+
+static void mesh_image_prepare(void){
+    const proc_surface *surface=&surfaces[0];
+    const ksn_mesh_snapshot *mesh=&surface->depth_committed;
+    ksn_rect box;
+    if(mesh_image.pixels||!surface->buffer_mesh||!surface->image_mode||!surface->buffer_due||
+       (!surface->pending&&!surface->has_committed)||
+       !mesh->enabled||!image_band_buf||!mesh_image_bounds(mesh,&box))return;
+    const unsigned width=box.x1-box.x0;
+    const size_t bytes=(size_t)width*(box.y1-box.y0)*sizeof(uint16_t);
+    uint16_t *pixels=depth_calloc(1,bytes);
+    if(!pixels)return; /* The ordinary strip path remains available under heap pressure. */
+    ksn_mesh_band_index *band_index=NULL;
+    /* Allocate the finished image first so index pressure cannot disable buffering. */
+    if(!surface->skip_mesh_band_index&&surface->fast_mesh&&depth_rows==PROC_IMAGE_BAND_ROWS
+#ifdef KSN_MESH_PREPARED_PROTOTYPE
+       &&(!surface->prepared_committed||!surface->prepared_committed->valid)
+#endif
+       &&ksn_mesh_band_index_fits(mesh)){
+        band_index=depth_calloc(1,ksn_mesh_band_index_bytes());
+        if(band_index&&!ksn_mesh_band_index_build(band_index,mesh)){free(band_index);band_index=NULL;}
+    }
+    const uint16_t color=surface->pending?surface->candidate_color:surface->committed_color;
+    image_band_valid=false;
+    for(unsigned y=box.y0;y<(unsigned)box.y1;){
+        unsigned rows=box.y1-y;
+        const unsigned limit=band_index?PROC_IMAGE_BAND_ROWS-y%PROC_IMAGE_BAND_ROWS:PROC_IMAGE_BAND_ROWS;
+        if(rows>limit)rows=limit;
+        for(unsigned i=0;i<rows*KSN_PROC_W;i++)image_band_buf[i]=color;
+        if(!render_rows(surface,surface->candidate,image_band_buf,y,rows,band_index)){
+            free(band_index);
+            free(pixels);
+            return;
+        }
+        for(unsigned i=0;i<rows;i++)
+            memcpy(pixels+(y+i-box.y0)*width,image_band_buf+i*KSN_PROC_W+box.x0,width*sizeof(uint16_t));
+        y+=rows;
+    }
+    free(band_index);
+    mesh_image.pixels=pixels;mesh_image.bounds=box;mesh_image.bytes=bytes;
+#ifdef ESP_PLATFORM
+    if(!mesh_image.reported){
+        ESP_LOGI("shiki","SHIKI_MESH_BUFFER bytes=%u",(unsigned)bytes);
+        mesh_image.reported=true;
+    }
+#endif
+}
+
+/* The cached rectangle contains the only non-background pixels of a pure mesh frame. */
+static void mesh_image_copy(unsigned y,unsigned x,unsigned count,uint16_t color,uint16_t *dst){
+    const ksn_rect box=mesh_image.bounds;
+    for(unsigned i=0;i<count;i++)dst[i]=color;
+    if(y<(unsigned)box.y0||y>=(unsigned)box.y1)return;
+    const unsigned start=x<(unsigned)box.x0?(unsigned)box.x0:x;
+    const unsigned end=x+count>(unsigned)box.x1?(unsigned)box.x1:x+count;
+    if(start>=end)return;
+    mesh_image.used=true;
+    memcpy(dst+(start-x),mesh_image.pixels+((y-box.y0)*(box.x1-box.x0)+start-box.x0),
+           (end-start)*sizeof *dst);
 }
 bool kobako_proc_band_damage(unsigned index,uint32_t *bands,int16_t x0[],int16_t x1[]){
 #ifdef KOBAKO_PROC_NO_BAND_DAMAGE
@@ -980,7 +1086,7 @@ static JSValue begin_mesh_impl(JSContext *ctx,JSValueConst self,int argc,JSValue
     proc_surface *surface=&surfaces[index];
     uint8_t *fresh=NULL;float *scratch=NULL;
     if(surface->depth_candidate.packets.capacity!=bytes){fresh=depth_calloc(1,bytes);if(!fresh)goto oom;}
-    if(depth_rows<rows){scratch=depth_calloc(KSN_PROC_W*rows,sizeof(float));if(!scratch)goto oom;}
+    if(!depth_workspace||depth_rows<rows){scratch=depth_calloc(KSN_PROC_W*rows,sizeof(float));if(!scratch)goto oom;}
     JSValue args[2]={argv[0],argc==5?argv[4]:JS_UNDEFINED};
     JSValue result=begin_impl(ctx,self,argc==5?2:1,args);
     if(JS_IsException(result)){free(fresh);free(scratch);return result;}
@@ -1348,6 +1454,8 @@ static JSValue commit_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCons
                        KOBAKO_ERR_BUSY,"Kasane presentation unavailable");
     }
     surface->candidate->ready=true;
+    /* An unbound image can be acknowledged before its first visible read. */
+    surface->buffer_due=surface->buffer_mesh&&surface->depth_committed.enabled;
     surface->pending=true;
     pending_surface=building_surface;
     image_band_valid=false;carry_drop();
@@ -1445,7 +1553,7 @@ static JSValue resource_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCo
     (void)self;
     const char *op="kasane.shiki.resource";
     unsigned index=0;
-    /* resource({maxSegments, spare}): surface 0's image, its buffer sized
+    /* resource(options): surface 0's image, its buffer sized
      * for maxSegments + spare (createSurface()'s options for surface 1).
      * Decided before surface 0's first beginFrame allocates it; after that
      * only the same values are accepted. */
@@ -1456,12 +1564,33 @@ static JSValue resource_impl(JSContext *ctx,JSValueConst self,int argc,JSValueCo
             return failure(ctx,op,KOBAKO_ERR_INVALID_ARGUMENT,"maxSegments must be an integer 1..1024");
         if(!spare_option(ctx,argv[0],&spare,&spare_set))
             return failure(ctx,op,KOBAKO_ERR_INVALID_ARGUMENT,"spare must be an integer 0..1024");
+        JSValue buffer=JS_GetPropertyStr(ctx,argv[0],"bufferMesh");
+        if(JS_IsException(buffer))return JS_EXCEPTION;
+        const bool valid_buffer=JS_IsUndefined(buffer)||JS_IsBool(buffer);
+        const bool buffer_mesh=JS_IsBool(buffer)&&JS_ToBool(ctx,buffer);
+        JS_FreeValue(ctx,buffer);
+        if(!valid_buffer)return failure(ctx,op,KOBAKO_ERR_INVALID_ARGUMENT,"bufferMesh must be boolean");
+        JSValue fast=JS_GetPropertyStr(ctx,argv[0],"fastMesh");
+        if(JS_IsException(fast))return JS_EXCEPTION;
+        const bool valid_fast=JS_IsUndefined(fast)||JS_IsBool(fast);
+        const bool fast_mesh=JS_IsBool(fast)&&JS_ToBool(ctx,fast);
+        JS_FreeValue(ctx,fast);
+        if(!valid_fast)return failure(ctx,op,KOBAKO_ERR_INVALID_ARGUMENT,"fastMesh must be boolean");
+        JSValue bands=JS_GetPropertyStr(ctx,argv[0],"indexMeshBands");
+        if(JS_IsException(bands))return JS_EXCEPTION;
+        const bool valid_bands=JS_IsUndefined(bands)||JS_IsBool(bands);
+        const bool skip_mesh_band_index=JS_IsBool(bands)&&!JS_ToBool(ctx,bands);
+        JS_FreeValue(ctx,bands);
+        if(!valid_bands)return failure(ctx,op,KOBAKO_ERR_INVALID_ARGUMENT,"indexMeshBands must be boolean");
         const unsigned want=segments?segments:KSN_PROC_SEGMENTS;
         if(surfaces[0].candidate&&(surface_segments(&surfaces[0])!=want||
                                    surface_place(&surfaces[0])!=want+(spare_set?spare:want)))
             return failure(ctx,op,KOBAKO_ERR_BUSY,"surface 0's frames are already allocated");
         surfaces[0].max_segments=(uint16_t)segments;
         surfaces[0].spare=(uint16_t)spare;surfaces[0].spare_set=spare_set;
+        surfaces[0].buffer_mesh=buffer_mesh;
+        surfaces[0].fast_mesh=fast_mesh;
+        surfaces[0].skip_mesh_band_index=skip_mesh_band_index;
         return kobako_kasane_proc_resource(ctx);
     }
     if(argc>1||(argc==1&&!surface_index(ctx,argv[0],&index)))
@@ -1658,6 +1787,7 @@ void kobako_proc_reset(void){
     free(q7_owner_workspace);q7_owner_workspace=NULL;memset(&q7_backend_stats,0,sizeof q7_backend_stats);
 #endif
     free(depth_workspace);depth_workspace=NULL;depth_rows=0;
+    mesh_image_drop();mesh_image.reported=false;
     shiki_or_sys_free(image_band_buf);image_band_buf=NULL;
     shiki_or_sys_free(half_carry);half_carry=NULL;
     shiki_or_sys_free(shiki_vm);shiki_vm=NULL;
@@ -1670,6 +1800,19 @@ void kobako_proc_reset(void){
     trace=(kobako_proc_trace){0};trace_split=false;
 #endif
 }
+/* The acknowledged mesh remains available for repaint on resume.
+ * Only the next build's scratch can be released before the heap check. */
+void kobako_proc_release_mesh_scratch(void){
+    if(building||any_pending())return;
+    for(unsigned i=0;i<PROC_SURFACES;i++){
+        proc_surface *s=&surfaces[i];
+        free(s->depth_candidate.packets.data);
+        s->depth_candidate=(ksn_mesh_snapshot){0};
+    }
+    free(depth_workspace);depth_workspace=NULL;
+    image_band_valid=false;
+}
+
 void kobako_proc_end_turn(void){
     /* A thrown JS frame must not carry an unfinished candidate into the next
      * owner turn. Previously committed or pending presentation stays intact.
@@ -1683,6 +1826,10 @@ void kobako_proc_end_turn(void){
  * still takes exactly its two frames (test_kobako_proc_turn_qjs.c). No room
  * is no carry. On the UI task: the render that uses it may not be (5d). */
 void kobako_proc_prepare_render(unsigned strip_rows){
+    /* A resumed view may repaint the acknowledged mesh before beginMeshFrame. */
+    if(!depth_workspace&&depth_rows)
+        depth_workspace=depth_calloc(KSN_PROC_W*depth_rows,sizeof(float));
+    mesh_image_prepare();
     if(half_carry||strip_rows>=8)return;
     for(unsigned i=0;i<PROC_SURFACES;i++)if(surfaces[i].candidate){
         half_carry=shiki_or_sys_calloc(1,sizeof *half_carry);
@@ -1722,6 +1869,11 @@ static ksn_result image_span(void *ctx,uint16_t variant,uint16_t frame_number,
         (surface->has_committed?surface->committed:NULL);
     uint16_t color=surface->pending?surface->candidate_color:
         (surface->has_committed?surface->committed_color:0);
+    if(index==0&&mesh_image.pixels){
+        mesh_image_copy(y,x,count,color,rgb565);
+        memset(alpha,255,count);
+        goto span_done;
+    }
     /* Before the first frame or after reset, a blank image needs no
      * workspace allocation, including when allocations would fail. */
     if(!frame){
@@ -1742,7 +1894,7 @@ static ksn_result image_span(void *ctx,uint16_t variant,uint16_t frame_number,
         uint32_t band_start=esp_cpu_get_cycle_count();
 #endif
         for(unsigned i=0;i<rows*KSN_PROC_W;i++)image_band[i]=color;
-        if(frame&&!render_rows(surface,frame,image_band,band_y,(int)rows))return KSN_INVALID;
+        if(frame&&!render_rows(surface,frame,image_band,band_y,(int)rows,NULL))return KSN_INVALID;
 #ifdef KASANE_PROC_JS_DIAGNOSTIC
         image_band_cycles+=esp_cpu_get_cycle_count()-band_start;
         image_band_count++;
@@ -1787,6 +1939,10 @@ static ksn_result image_rows(void *ctx,uint16_t variant,uint16_t frame_number,
         (surface->has_committed?surface->committed:NULL);
     const uint16_t color=surface->pending?surface->candidate_color:
         (surface->has_committed?surface->committed_color:0);
+    if(key==1&&mesh_image.pixels){
+        for(unsigned i=0;i<rows;i++)mesh_image_copy(y+i,0,KSN_PROC_W,color,dst+i*stride);
+        return KSN_OK;
+    }
     /* Two pixels a store: the strip's rows start 4-byte aligned (240 px).
      * may_alias: the render below reads and writes these as uint16_t (the
      * strict-aliasing trap of docs/vm/aliasing-types.md). */
@@ -1797,7 +1953,7 @@ static ksn_result image_rows(void *ctx,uint16_t variant,uint16_t frame_number,
         const uint32_t pair=(uint32_t)color|(uint32_t)color<<16;
         for(unsigned i=0;i<n/2;i++)w[i]=pair;
     }else for(unsigned i=0;i<n;i++)dst[i]=color;
-    if(frame&&!render_rows(surface,frame,dst,y,rows))return KSN_INVALID;
+    if(frame&&!render_rows(surface,frame,dst,y,rows,NULL))return KSN_INVALID;
 #ifdef KASANE_PROC_JS_DIAGNOSTIC
     image_band_cycles+=esp_cpu_get_cycle_count()-start;
     image_band_count++;
@@ -1820,9 +1976,10 @@ ksn_result kobako_proc_backdrop(void *ctx,uint16_t y,uint16_t rows,uint16_t *pix
     uint16_t color=surface->pending?surface->candidate_color:
         (surface->has_committed?surface->committed_color:0);
     for(unsigned i=0;i<(unsigned)rows*KSN_PROC_W;i++)pixels[i]=color;
-    return !frame||render_rows(surface,frame,pixels,y,rows)?KSN_OK:KSN_INVALID;
+    return !frame||render_rows(surface,frame,pixels,y,rows,NULL)?KSN_OK:KSN_INVALID;
 }
 void kobako_proc_present_result(ksn_result result){
+    mesh_image_finish(result);
     carry_drop();
     proc_surface *surface=&surfaces[pending_surface];
     bool repairing=false;
@@ -1865,4 +2022,5 @@ void kobako_proc_present_result(ksn_result result){
 void kobako_proc_overlay_present_result(ksn_result result){
     if(any_pending()&&surfaces[pending_surface].image_mode)
         kobako_proc_present_result(result);
+    else mesh_image_finish(result);
 }

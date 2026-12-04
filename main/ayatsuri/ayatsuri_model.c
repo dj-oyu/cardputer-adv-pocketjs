@@ -591,12 +591,58 @@ static bool mesh_prepare_projection(const ayatsuri_model_instance *i,const float
     for(unsigned r=0;r<12;r++)if(!isfinite(projection[r]))return false;
     return true;
 }
+enum { MODEL_PALETTE_NODES=32, MODEL_PALETTE_MAX_BYTES=4096 };
+typedef struct {
+    float linear[3][3];
+    uint16_t colors[KSN_PROC_GOURAUD_VERTICES];
+} model_palette_entry;
+struct ayatsuri_model_palette {
+    float light[6];
+    uint32_t valid;
+    model_palette_entry nodes[];
+};
+_Static_assert(sizeof(ayatsuri_model_palette)+MODEL_PALETTE_NODES*sizeof(model_palette_entry)<=
+               MODEL_PALETTE_MAX_BYTES,"mesh palette must fit in 4 KiB");
+
+/* Specular depends on the view. A single RGB565 value can represent both
+ * channels only for matching albedos on a single-sided cold mesh. */
+static bool mesh_palette_eligible(bool sided,const uint8_t *descriptor,const uint8_t *material){
+    return !sided&&mf(material+8)==0&&m16(descriptor+14)==m16(descriptor+16);
+}
+
+size_t ayatsuri_model_palette_bytes(const ayatsuri_model *model){
+    if(!model||!model->section[8].count)return 0;
+    unsigned nodes=model->node_count<MODEL_PALETTE_NODES?model->node_count:MODEL_PALETTE_NODES;
+    for(;nodes;--nodes){
+        const uint8_t *node=row(model,1,nodes-1,16);
+        if(node[2]==3&&mesh_palette_eligible(mesh_double(model,node),
+                row(model,9,m16(node+4),32),row(model,5,m16(node+8),72)))
+            return sizeof(ayatsuri_model_palette)+nodes*sizeof(model_palette_entry);
+    }
+    return 0;
+}
+
 /* The optional projection cache belongs to one unlit evaluation. The camera
  * basis is fixed throughout that evaluation and the key includes signed zero. */
-static __attribute__((noinline)) bool mesh_packet(ayatsuri_model_instance *i,unsigned id,const float right[3],const float down[3],const float forward[3],const ayatsuri_skin_result *geometry,mesh_projection_cache *cache,ayatsuri_visibility_faces faces){
+static __attribute__((noinline)) bool mesh_packet(ayatsuri_model_instance *i,unsigned id,const float right[3],const float down[3],const float forward[3],const ayatsuri_skin_result *geometry,mesh_projection_cache *cache,ayatsuri_visibility_faces faces,
+        ayatsuri_model_palette *palette_cache){
     const ayatsuri_model *model=i->model;const uint8_t *node=row(model,1,id,16),*d=row(model,9,m16(node+4),32),
         *material=row(model,5,m16(node+8),72);
     const unsigned nv=m16(d+2),nt=m16(d+6);const bool sided=mesh_double(model,node),unlit=cache!=NULL;float *m=work(i,id);
+    model_palette_entry *palette=NULL;
+    uint32_t palette_bit=0;
+    if(palette_cache&&id<MODEL_PALETTE_NODES&&!geometry&&!unlit&&
+       mesh_palette_eligible(sided,d,material)){
+        palette=palette_cache->nodes+id;
+        palette_bit=UINT32_C(1)<<id;
+    }
+    /* Translation changes projected positions, but normals and diffuse
+     * shading depend only on the linear part of the world transform. */
+    const bool cached=palette&&(palette_cache->valid&palette_bit)&&
+        !memcmp(palette->linear[0],m,3*sizeof(float))&&
+        !memcmp(palette->linear[1],m+4,3*sizeof(float))&&
+        !memcmp(palette->linear[2],m+8,3*sizeof(float));
+    if(palette&&!cached)palette_cache->valid&=~palette_bit;
     ksn_proc_gouraud_patch *p=(ksn_proc_gouraud_patch *)((uint8_t *)m+84);
     float *xy=(float *)((uint8_t *)p+sizeof *p),*depth=xy+2*nv;
     double normal[9];
@@ -605,11 +651,14 @@ static __attribute__((noinline)) bool mesh_packet(ayatsuri_model_instance *i,uns
     if(cache&&cache->valid&&!memcmp(cache->world,m,sizeof cache->world)){
         reflected=cache->reflected;
     }else{
-        if(!mesh_prepare_projection(i,m,right,down,forward,projection,unlit?NULL:normal,&reflected))return false;
+        if(!mesh_prepare_projection(i,m,right,down,forward,projection,unlit||cached?NULL:normal,&reflected))return false;
         if(cache){memcpy(cache->world,m,sizeof cache->world);cache->reflected=reflected;cache->valid=true;}
     }
-    if(!unlit)for(unsigned r=0;r<8;r++)coeff[r]=mf(material+4*r);
-    ayatsuri_shade_basis shade={0};if(!unlit&&!ayatsuri_shade_prepare(i->lighting,&shade))return false;
+    ayatsuri_shade_basis shade={0};
+    if(!unlit&&!cached){
+        for(unsigned r=0;r<8;r++)coeff[r]=mf(material+4*r);
+        if(!ayatsuri_shade_prepare(i->lighting,&shade))return false;
+    }
     /* The unlit material callback borrows only declared vertices/depth and
      * selected indices. Each is fully written below. No full patch escapes. */
     if(unlit)memset(&p->header,0,sizeof p->header);
@@ -627,6 +676,10 @@ static __attribute__((noinline)) bool mesh_packet(ayatsuri_model_instance *i,uns
             if(sided){uint16_t *back=mesh_back_colors(i,id,nv)+2*v;back[0]=back[1]=0;}
             continue;
         }
+        if(cached){
+            out->color_a=out->color_b=palette->colors[v];
+            continue;
+        }
         const float nx=geometry?geometry[v].normal[0]:mf(cold+12),
             ny=geometry?geometry[v].normal[1]:mf(cold+16),nz=geometry?geometry[v].normal[2]:mf(cold+20);
         const double x=normal[0]*nx+normal[1]*ny+normal[2]*nz,
@@ -637,7 +690,8 @@ static __attribute__((noinline)) bool mesh_packet(ayatsuri_model_instance *i,uns
         for(unsigned r=0;r<3;r++)snorm[r]=(int16_t)fmax(-32767,fmin(32767,floor(components[r]*32767/length+0.5)));
         if(!snorm[0]&&!snorm[1]&&!snorm[2])return false;
         out->color_a=ayatsuri_shade_sample(snorm,m16(d+14),d[18],i->lighting,coeff,&shade);
-        out->color_b=ayatsuri_shade_sample(snorm,m16(d+16),d[18],i->lighting,coeff,&shade);
+        if(palette)palette->colors[v]=out->color_b=out->color_a;
+        else out->color_b=ayatsuri_shade_sample(snorm,m16(d+16),d[18],i->lighting,coeff,&shade);
         if(sided){
             // Reverse before SNORM rounding, not after asymmetric tie rounding.
             for(unsigned r=0;r<3;r++)snorm[r]=(int16_t)fmax(-32767,fmin(32767,floor(-components[r]*32767/length+0.5)));
@@ -645,6 +699,10 @@ static __attribute__((noinline)) bool mesh_packet(ayatsuri_model_instance *i,uns
             back[0]=ayatsuri_shade_sample(snorm,m16(d+14),d[18],i->lighting,coeff,&shade);
             back[1]=ayatsuri_shade_sample(snorm,m16(d+16),d[18],i->lighting,coeff,&shade);
         }
+    }
+    if(palette&&!cached){
+        for(unsigned row=0;row<3;++row)memcpy(palette->linear[row],m+4*row,3*sizeof(float));
+        palette_cache->valid|=palette_bit;
     }
     /* A hidden unlit mesh still supplies validated local/projected vertices
      * to its sink. The view always has zero visible triangles and no indices. */
@@ -675,10 +733,10 @@ static __attribute__((noinline)) bool mesh_packet(ayatsuri_model_instance *i,uns
 #ifdef AYATSURI_MODEL_EXPERIMENTAL_PROVIDER
 static ayatsuri_model_status evaluate_meshes_core(ayatsuri_model_instance *i,
         const float camera[9],const float light[6],const ayatsuri_model_mesh_geometry *meshes,size_t count,
-        ayatsuri_model_geometry_provider provider,void *context,ayatsuri_skin_result *slot){
+        ayatsuri_model_palette *palette,ayatsuri_model_geometry_provider provider,void *context,ayatsuri_skin_result *slot){
 #else
 static ayatsuri_model_status evaluate_meshes(ayatsuri_model_instance *i,
-        const float camera[9],const float light[6],const ayatsuri_model_mesh_geometry *meshes,size_t count){
+        const float camera[9],const float light[6],const ayatsuri_model_mesh_geometry *meshes,size_t count,ayatsuri_model_palette *palette){
 #endif
     add_count(&i->stats.eval_calls,1);
 #ifndef AYATSURI_MODEL_STREAM_INTERNAL
@@ -694,6 +752,10 @@ static ayatsuri_model_status evaluate_meshes(ayatsuri_model_instance *i,
     for(unsigned k=0;k<6;++k){if(!isfinite(light[k])||(k>=3&&!unit(light[k]))){i->evaluated=false;return leave(i,AYATSURI_MODEL_INVALID);}if(light[k]!=i->light[k])same=false;}
     if(!(camera[6]>0)){i->evaluated=false;return leave(i,AYATSURI_MODEL_INVALID);}
     if(same)return leave(i,AYATSURI_MODEL_OK);
+    if(palette&&memcmp(palette->light,light,sizeof palette->light)){
+        memcpy(palette->light,light,sizeof palette->light);
+        palette->valid=0;
+    }
     i->evaluated=false;memcpy(i->camera,camera,36);memcpy(i->light,light,24);
     double fx=(double)camera[0]-camera[3],fy=(double)camera[1]-camera[4],fz=(double)camera[2]-camera[5];
     const double distance=hypot3(fx,fy,fz);
@@ -773,7 +835,7 @@ static ayatsuri_model_status evaluate_meshes(ayatsuri_model_instance *i,
             states(i)[j].offset=(uint32_t)shared;
             const ayatsuri_visibility_faces faces=request->faces?
                 request->faces[request->route_cursor]:AYATSURI_VISIBILITY_POSITIVE;
-            bool ok=mesh_packet(i,j,right,down,forward,geometry,request->unlit?&projection_cache:NULL,faces);
+            bool ok=mesh_packet(i,j,right,down,forward,geometry,request->unlit?&projection_cache:NULL,faces,palette);
             if(ok){
                 const ksn_proc_gouraud_patch *patch=(const void*)((const uint8_t*)work(i,j)+84);
                 const float *xy=(const void*)((const uint8_t*)patch+sizeof *patch);
@@ -792,7 +854,7 @@ static ayatsuri_model_status evaluate_meshes(ayatsuri_model_instance *i,
         }
 #else
         if((node[2]==1&&!ellipse_packet(i,j,right,down))||(node[2]==2&&!blend_packet(i,j,right,down,forward))||
-           (node[2]==3&&!mesh_packet(i,j,right,down,forward,geometry,NULL,AYATSURI_VISIBILITY_POSITIVE)))
+           (node[2]==3&&!mesh_packet(i,j,right,down,forward,geometry,NULL,AYATSURI_VISIBILITY_POSITIVE,palette)))
             return leave(i,AYATSURI_MODEL_RANGE);
         if(node[2]){add_count(&i->stats.projection_updates,1);add_count(&i->stats.shade_updates,1);}
 #endif
@@ -806,15 +868,19 @@ static ayatsuri_model_status evaluate_meshes(ayatsuri_model_instance *i,
 #ifdef AYATSURI_MODEL_EXPERIMENTAL_PROVIDER
 /* Existing public entry points retain their original behavior. */
 static ayatsuri_model_status evaluate_meshes(ayatsuri_model_instance *i,
-        const float camera[9],const float light[6],const ayatsuri_model_mesh_geometry *meshes,size_t count){
-    return evaluate_meshes_core(i,camera,light,meshes,count,NULL,NULL,NULL);
+        const float camera[9],const float light[6],const ayatsuri_model_mesh_geometry *meshes,size_t count,ayatsuri_model_palette *palette){
+    return evaluate_meshes_core(i,camera,light,meshes,count,palette,NULL,NULL,NULL);
 }
 #endif
 ayatsuri_model_status ayatsuri_model_instance_evaluate(ayatsuri_model_instance *i,const void *owner,
         uint32_t generation,const float camera[9],const float light[6]){
+    return ayatsuri_model_evaluate_cached(i,owner,generation,camera,light,NULL);
+}
+ayatsuri_model_status ayatsuri_model_evaluate_cached(ayatsuri_model_instance *i,const void *owner,
+        uint32_t generation,const float camera[9],const float light[6],ayatsuri_model_palette *palette){
     ayatsuri_model_status status=enter(i,owner,generation);if(status)return status;
     if(i->model->provider_only)return leave(i,AYATSURI_MODEL_INVALID);
-    return evaluate_meshes(i,camera,light,NULL,0);
+    return evaluate_meshes(i,camera,light,NULL,0,palette);
 }
 static bool geometry_span(const ayatsuri_model_instance *i,const void *p,size_t bytes,size_t align){
     return p&&!((uintptr_t)p%align)&&bytes<=UINTPTR_MAX-(uintptr_t)p&&
@@ -847,7 +913,7 @@ ayatsuri_model_status ayatsuri_model_instance_evaluate_meshes(ayatsuri_model_ins
             if(fabs(length-1)>1e-4)return leave(i,AYATSURI_MODEL_INVALID);
         }
     }
-    return evaluate_meshes(i,camera,light,meshes,count);
+    return evaluate_meshes(i,camera,light,meshes,count,NULL);
 }
 ayatsuri_model_status ayatsuri_model_instance_next(ayatsuri_model_instance *i,const void *owner,
         uint32_t generation,uint32_t *cursor,ayatsuri_model_packet *out){
@@ -938,7 +1004,7 @@ ayatsuri_model_status ayatsuri_model_candidate_evaluate_provider(ayatsuri_model_
             if(mesh_double(i->model,node)||d[10]||m16(d+2)>32)return leave(i,AYATSURI_MODEL_INVALID);
         }
     }
-    return evaluate_meshes_core(i,camera,light,NULL,0,provider,context,slot);
+    return evaluate_meshes_core(i,camera,light,NULL,0,NULL,provider,context,slot);
 }
 
 #endif /* AYATSURI_MODEL_EXPERIMENTAL_PROVIDER */
@@ -1071,7 +1137,7 @@ ayatsuri_model_status ayatsuri_model_evaluation_project(const ayatsuri_model_eva
     if(!geometry_span(i,camera,9*sizeof *camera,_Alignof(float))||
        !geometry_span(i,light,6*sizeof *light,_Alignof(float)))return leave(i,AYATSURI_MODEL_INVALID);
     const uint8_t outputs=i->evaluation_outputs;
-    status=evaluate_meshes(i,camera,light,NULL,0);
+    status=evaluate_meshes(i,camera,light,NULL,0,NULL);
     /* Projection reuses the evaluation's world matrices and only writes
      * view-dependent scratch, so a failed projection also preserves it. */
     i->evaluation_outputs=outputs;

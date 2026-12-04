@@ -1963,6 +1963,11 @@ void app_main(void) {
     // what makes a measurement across them mean anything. Why it exists:
     // CCOUNT is per core, so a budget that reads it needs a task that cannot
     // migrate between two reads (docs/vm/vm-L1-report.md sec.8).
-    if(xTaskCreatePinnedToCore(ui_task,"ui",32768,NULL,5,NULL,
+#ifdef CONFIG_AYATSURI_POSE_DMA_PROBE
+    const unsigned ui_stack_bytes=32*1024;
+#else
+    const unsigned ui_stack_bytes=28*1024;
+#endif
+    if(xTaskCreatePinnedToCore(ui_task,"ui",ui_stack_bytes,NULL,5,NULL,
         CONFIG_KOBAKO_UI_TASK_CORE<0?tskNO_AFFINITY:CONFIG_KOBAKO_UI_TASK_CORE)!=pdPASS)abort();
 }
