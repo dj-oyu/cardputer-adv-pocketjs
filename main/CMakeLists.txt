@@ -35,7 +35,7 @@ set(KASANE_PET_SOURCES "pet/ksn_pet.c" "pet/ksn_pet_builtin.c")
 set(KASANE_SOURCES "ui/kasane/ksn_runtime.c" "ui/kasane/ksn_schema.c" "ui/kasane/ksn_schema_session.c" "ui/kasane/ksn_source.c" "kobako/app_view_assets.c" "kobako/app_view_provider.c" "apps/player/app_music_view.c" "kobako/app_legacy_presenter.c" "kobako/app_notice.c" "kobako/kobako_kasane.c" "ui/kasane/ksn_core.c" "ui/kasane/ksn_view.c" "ui/kasane/ksn_indicator.c" "ui/kasane/ksn_render.c" "ui/kasane/ksn_blend_pie.c" "ui/kasane/ksn_cache.c" "ui/kasane/ksn_modal.c")
 list(APPEND KASANE_SOURCES
     "hone/hone_frame.c" "hone/aynm_mesh.c"
-    "ayatsuri/ayatsuri_model.c" "ayatsuri/ayatsuri_visibility.c"
+    "ayatsuri/ayatsuri_model.c" "ayatsuri/ayatsuri_visibility.c" "ayatsuri/ayatsuri_pose_track.c" "kobako/kobako_ayatsuri_track.c"
     "ayatsuri/compact_opaque.c" "ui/kasane/ksn_mesh_depth.c"
     "kobako/kobako_shiki_frame.c" "kobako/shiki_memstat.c" "kobako/shiki_heap.c" "kobako/kobako_shiki_api.c" "apps/derby/kobako_derby.c" "apps/derby/derby_ser_int.c" "apps/derby/derby_ser_pie.c" "kobako/kobako_shape.c" "kobako/kobako_grid.c" "kobako/kobako_video.c" "kobako/kobako_pixel.c"
     "kobako/kobako_video_stream.c" "kobako/kobako_video_sd_stream.c"
@@ -238,6 +238,16 @@ idf_component_register(SRCS ${MSP2807_SOURCES} "hal/usb_console.c" "hal/rtc_task
     EMBED_TXTFILES "../apps/hello/main.js" "../apps/kasane/demo.js" "../apps/kasane/proc_megademo.js" "../apps/kasane/grid_fold.js" "../apps/kasane/grid_lab.js" ${KASANE_VIDEO_LAB_SOURCE} "../apps/imucal/imucal.js" "../apps/pet/pet.js" ${COMPANION_APP_SOURCE} "../apps/deskclock/deskclock.js" "../apps/player/player.js" "../apps/stress/stress.js" ${KOBAKO_SHIKI_DEBUG_APPS} "../apps/lcdcatch/lcd_catch.js" ${DERBY_WATCH_SOURCE} "../apps/bigwave/big_wave.js" "../apps/netcheck/netcheck.js" "../apps/netcheck/tlscycle.js"
     EMBED_FILES "../apps/pet/assets/pets-compact.bin"
     LDFRAGMENTS ${KOBAKO_LDFRAGMENTS})
+include("${CMAKE_SOURCE_DIR}/tools/ayatsuri/companion_assets.cmake")
+if(NOT CONFIG_AYATSURI_POSE_DMA_PROBE)
+    companion_assets(companion_models cardputer_adv.aynm stackchan.aynm
+        companion_fox.aytrack companion_owl.aytrack companion_robot.aytrack
+        companion_cloud.aytrack companion_human.aytrack)
+    foreach(model IN LISTS companion_models)
+        target_add_binary_data(${COMPONENT_LIB} "${model}" BINARY)
+    endforeach()
+    set_property(SOURCE "kobako/kobako_fs.c" APPEND PROPERTY COMPILE_DEFINITIONS KOBAKO_COMPANION_ASSETS=1)
+endif()
 target_link_libraries(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=xQueueCreateMutex" "-Wl,--wrap=vQueueDelete")
 # The hot/cold layout of the turn-path files (KOBAKO_NATIVE_HOTCOLD,
@@ -644,7 +654,7 @@ set_property(SOURCE "main.c" "kobako/app_control.c" "kobako/kobako_bridge.c" "ko
              APPEND PROPERTY COMPILE_OPTIONS "-fstack-usage")
 
 # Keep managed mesh F32 evaluation and coverage order consistent with host.
-set_source_files_properties(ayatsuri/ayatsuri_model.c ayatsuri/ayatsuri_visibility.c ui/kasane/ksn_mesh_depth.c PROPERTIES COMPILE_OPTIONS "-O2;-ffp-contract=off")
+set_source_files_properties(ayatsuri/ayatsuri_model.c ayatsuri/ayatsuri_visibility.c ayatsuri/ayatsuri_pose_track.c ui/kasane/ksn_mesh_depth.c PROPERTIES COMPILE_OPTIONS "-O2;-ffp-contract=off")
 set_property(SOURCE ui/kasane/ksn_shiki_frame.c APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
 
 
@@ -736,12 +746,19 @@ if(CONFIG_AYATSURI_POSE_DMA_PROBE)
             endif()
             if(ay_track_characters)
                 # Every *.hca in the directory becomes a selectable character, in name order.
-                set(AYATSURI_CHARACTER_DIR "${CMAKE_SOURCE_DIR}/assets/characters" CACHE PATH "Directory of *.hcz character assets")
-                set(character_dir "${AYATSURI_CHARACTER_DIR}")
-                file(GLOB character_images "${character_dir}/*.hcz")
+                  set(AYATSURI_CHARACTER_DIR "" CACHE PATH "Override directory of *.hcz character assets")
+                  if(AYATSURI_CHARACTER_DIR STREQUAL "${CMAKE_SOURCE_DIR}/assets/characters")
+                      # The former in-tree default can be left in existing build caches.
+                      set(AYATSURI_CHARACTER_DIR "" CACHE PATH "Override directory of *.hcz character assets" FORCE)
+                  endif()
+                  if(AYATSURI_CHARACTER_DIR)
+                      file(GLOB character_images "${AYATSURI_CHARACTER_DIR}/*.hcz")
+                  else()
+                      companion_assets(character_images cloud.hcz fox.hcz human.hcz)
+                  endif()
                 list(SORT character_images)
                 if(NOT character_images)
-                    message(FATAL_ERROR "No character assets: export *.hcz with tools/ayatsuri/asset/export_character_track.py into assets/characters")
+                     message(FATAL_ERROR "No character assets in AYATSURI_CHARACTER_DIR")
                 endif()
                 set(character_externs "")
                 set(character_rows "")

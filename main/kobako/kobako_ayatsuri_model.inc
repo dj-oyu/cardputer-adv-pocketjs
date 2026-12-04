@@ -1,7 +1,7 @@
 #include "ui/kasane/ksn_mesh_depth.h"
 /* Immutable cold model + independently owned mutable instances. Include after
  * shade_buffer/fail helpers. No JS backing pointer survives a synchronous call.
- * All native storage is charged to the ordinary guest allocator. */
+ * Model and actor storage is charged to the ordinary guest allocator. */
 #include "ayatsuri/ayatsuri_model_skin.h"
 
 typedef struct {
@@ -19,6 +19,31 @@ typedef struct {
     size_t skin_bytes;
     bool closed,busy;
 } kobako_model_actor;
+/* The UI task lends the transient palette to one actor at a time.
+ * Other actors use the ordinary path until the owner releases its palette. */
+static kobako_model_actor *palette_owner;
+static ayatsuri_model_palette *mesh_palette;
+
+void kobako_ayatsuri_release_palette(void){
+    free(mesh_palette);
+    mesh_palette=NULL;
+    palette_owner=NULL;
+}
+
+static ayatsuri_model_palette *managed_mesh_palette(kobako_model_actor *actor){
+    if(palette_owner)return palette_owner==actor?mesh_palette:NULL;
+    const size_t bytes=ayatsuri_model_palette_bytes(actor->core.model);
+    if(!bytes)return NULL;
+#ifdef ESP_PLATFORM
+    mesh_palette=heap_caps_calloc(1,bytes,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+#else
+    mesh_palette=calloc(1,bytes);
+#endif
+    /* An allocation failure keeps this actor on the ordinary renderer. */
+    palette_owner=actor;
+    return mesh_palette;
+}
+
 static JSClassID kobako_model_class,kobako_model_instance_class;
 static kobako_class_owner_t kobako_model_class_owner, kobako_model_instance_class_owner;
 
@@ -79,6 +104,7 @@ static void managed_model_unref(JSRuntime *rt,kobako_model_owner *m){
 }
 static void managed_instance_release(JSRuntime *rt,kobako_model_actor *a){
     if(!a->closed){
+        if(palette_owner==a)kobako_ayatsuri_release_palette();
         kobako_model_owner *m=a->shared;
         (void)ayatsuri_model_instance_dispose(&a->core,a,1);
         js_free_rt(rt,a->arena);a->arena=NULL;
@@ -170,7 +196,7 @@ static JSValue managed_instance_evaluate(JSContext *ctx,JSValueConst self,int ar
     if(argc==2&&managed_model_buffer(ctx,argv[0],JS_TYPED_ARRAY_FLOAT32,false,&camera)&&camera.bytes==36&&
        managed_model_buffer(ctx,argv[1],JS_TYPED_ARRAY_FLOAT32,false,&light)&&light.bytes==24){
         float c[9],l[6];memcpy(c,camera.data,sizeof c);memcpy(l,light.data,sizeof l);
-        status=ayatsuri_model_instance_evaluate(&a->core,a,1,c,l);
+        status=ayatsuri_model_evaluate_cached(&a->core,a,1,c,l,managed_mesh_palette(a));
     }
     a->busy=false;return status==AYATSURI_MODEL_OK?JS_UNDEFINED:managed_model_error(ctx,op,status);
 }
@@ -554,6 +580,18 @@ JSValue kobako_ayatsuri_model_from_static(JSContext *ctx,const uint8_t *data,siz
 }
 static JSValue js_ayatsuri_model_open(JSContext *ctx,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;const char *op="ayatsuri.modelOpen";
+#ifdef ESP_PLATFORM
+    if(argc==1&&JS_IsString(argv[0])){
+        size_t length=0,bytes=0;
+        const uint8_t *data=NULL;
+        const char *path=JS_ToCStringLen(ctx,&length,argv[0]);
+        if(!path)return JS_EXCEPTION;
+        const char *error=kobako_fs_asset_view(path,length,&data,&bytes);
+        JS_FreeCString(ctx,path);
+        if(error)return fail(ctx,op,error,"expected an existing assets:/ model");
+        return kobako_ayatsuri_model_from_static(ctx,data,bytes);
+    }
+#endif
     /* JS_IsArrayBuffer excludes SharedArrayBuffer in quickjs-ng. Snapshot
      * before validation; subsequent detachment/mutation cannot affect Model. */
     if(argc!=1||!JS_IsArrayBuffer(argv[0]))return invalid(ctx,op,"expected non-shared ArrayBuffer");

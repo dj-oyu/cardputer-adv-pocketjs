@@ -215,8 +215,8 @@ JSValue kobako_kasane_video_resource(JSContext *ctx,const ksn_image_port *port){
     JS_SetOpaque(object,(void *)(uintptr_t)state->video_resource.value);
     return object;
 }
-JSValue kobako_kasane_pixel_resource(JSContext *ctx,const ksn_image_port *port){
-    const char *op="kasane.pixel.open";
+static JSValue pixel_resource(JSContext *ctx,const ksn_image_port *port,bool track){
+    const char *op=track?"ayatsuri.trackOpen":"kasane.pixel.open";
     if(!port||!port->width||!port->height||
        (state&&state->building.value))return throw_result(ctx,KSN_INVALID,op);
     JSValue object=JS_NewObjectClass(ctx,image_class);
@@ -230,14 +230,29 @@ JSValue kobako_kasane_pixel_resource(JSContext *ctx,const ksn_image_port *port){
             JS_FreeValue(ctx,object);return JS_EXCEPTION;
         }
     if(!ensure_state(ctx,op)){JS_FreeValue(ctx,object);return JS_EXCEPTION;}
-    if(!state->pixel_resource.value){
-        ksn_resource resource={0};
-        ksn_result result=ksn_view_host_register_image(view(),port,&resource);
+    ksn_resource *slot=track?&state->track_resource:&state->pixel_resource;
+    if(!slot->value){
+        ksn_result result=ksn_view_host_register_image(view(),port,slot);
         if(result!=KSN_OK){JS_FreeValue(ctx,object);return throw_result(ctx,result,op);}
-        state->pixel_resource=resource;
     }
-    JS_SetOpaque(object,(void *)(uintptr_t)state->pixel_resource.value);
+    JS_SetOpaque(object,(void *)(uintptr_t)slot->value);
     return object;
+}
+JSValue kobako_kasane_pixel_resource(JSContext *ctx,const ksn_image_port *port){
+    return pixel_resource(ctx,port,false);
+}
+JSValue kobako_kasane_track_resource(JSContext *ctx,const ksn_image_port *port){
+    return pixel_resource(ctx,port,true);
+}
+bool kobako_kasane_track_can_stage(void){
+    return state&&state->track_resource.value&&!state->building.value&&
+           !state->submitted.value&&!ksn_runtime_has_submission();
+}
+bool kobako_kasane_track_invalidate(const ksn_damage *damage){
+    if(!state||!state->track_resource.value)return false;
+    const bool visible=ksn_runtime_invalidate_image_source_damage(state->track_resource,damage);
+    if(visible)kobako_grid_source_invalidated(state->track_resource.value);
+    return visible;
 }
 void kobako_kasane_pixel_invalidate(void){
     if(state&&state->pixel_resource.value){

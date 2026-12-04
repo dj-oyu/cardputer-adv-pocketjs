@@ -116,6 +116,8 @@ void kobako_kasane_present_begin(kobako_kasane_present_job *job) {
         kobako_grid_present_result(KSN_OK);
     if(kobako_video_pending()&&!kobako_kasane_needs_present())
         kobako_video_present_result(KSN_OK);
+    if(kobako_ayatsuri_track_pending()&&!kobako_kasane_needs_present())
+        kobako_ayatsuri_track_present_result(KSN_OK);
     if(kobako_pixel_pending()&&!kobako_kasane_needs_present())
         kobako_pixel_present_result(KSN_OK);
     if(!kobako_kasane_needs_present()) {job->result=KSN_OK;return;}
@@ -138,6 +140,7 @@ ksn_result kobako_kasane_present_end(kobako_kasane_present_job *job) {
     kobako_grid_present_result(result);
     kobako_video_present_result(result);
     kobako_pixel_present_result(result);
+    kobako_ayatsuri_track_present_result(result);
 #ifdef KASANE_PROC_JS_DIAGNOSTIC
     if(job->proc_candidate&&result==KSN_OK&&stats->transferred_bytes){
         ESP_LOGI("PROC_JS","frame=%lu bytes=%lu",
@@ -167,6 +170,8 @@ ksn_result kobako_kasane_present(const ksn_display_port *display,ksn_render_stat
         kobako_grid_present_result(KSN_OK);
     if(kobako_video_pending()&&!kobako_kasane_needs_present())
         kobako_video_present_result(KSN_OK);
+    if(kobako_ayatsuri_track_pending()&&!kobako_kasane_needs_present())
+        kobako_ayatsuri_track_present_result(KSN_OK);
     if(kobako_pixel_pending()&&!kobako_kasane_needs_present())
         kobako_pixel_present_result(KSN_OK);
     if(!kobako_kasane_needs_present()) return KSN_OK;
@@ -181,6 +186,7 @@ ksn_result kobako_kasane_present(const ksn_display_port *display,ksn_render_stat
     kobako_grid_present_result(result);
     kobako_video_present_result(result);
     kobako_pixel_present_result(result);
+    kobako_ayatsuri_track_present_result(result);
 #ifdef KASANE_PROC_JS_DIAGNOSTIC
     if(proc_candidate&&result==KSN_OK&&stats->transferred_bytes){
         ESP_LOGI("PROC_JS","frame=%lu bytes=%lu",
@@ -202,6 +208,7 @@ ksn_result kobako_kasane_present_backdrop(const ksn_display_port *display,
         kobako_grid_present_result(KSN_OK);
         kobako_video_present_result(KSN_OK);
         kobako_pixel_present_result(KSN_OK);
+        kobako_ayatsuri_track_present_result(KSN_OK);
         return KSN_OK;
     }
     if(display)kobako_proc_prepare_render(display->strip_rows);
@@ -210,6 +217,7 @@ ksn_result kobako_kasane_present_backdrop(const ksn_display_port *display,
     kobako_grid_present_result(result);
     kobako_video_present_result(result);
     kobako_pixel_present_result(result);
+    kobako_ayatsuri_track_present_result(result);
     apply_outcome();return result;
 }
 void kobako_kasane_end_turn(void) {

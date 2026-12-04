@@ -53,6 +53,16 @@ typedef struct {
     uint64_t evaluation_serial;
 } ayatsuri_model_instance;
 
+typedef struct ayatsuri_model_palette ayatsuri_model_palette;
+
+/* Optional caller-owned scratch for camera-independent mesh colours. Allocate
+ * the reported size zeroed and keep it exclusive to one instance lifetime.
+ * Passing NULL uses the ordinary path. The core never owns the scratch. */
+size_t ayatsuri_model_palette_bytes(const ayatsuri_model *);
+ayatsuri_model_status ayatsuri_model_evaluate_cached(ayatsuri_model_instance *,
+        const void *owner,uint32_t generation,const float camera[9],const float light[6],
+        ayatsuri_model_palette *);
+
 /* Camera-independent native evaluation of ordinary AYNM v1 models.
  * Handles and the cold byte span remain caller-owned. Names and row spans
  * may be unaligned; their lengths exclude any terminator. */

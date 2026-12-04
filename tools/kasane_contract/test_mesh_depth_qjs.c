@@ -25,6 +25,51 @@ static ksn_proc_gouraud_patch triangle(uint16_t color){
 static void append(JSContext *ctx,ksn_proc_gouraud_patch *p,const float *z){
  JSValue v=kobako_proc_native_mesh(ctx,"test",p,z,1);REQUIRE(!JS_IsException(v));JS_FreeValue(ctx,v);
 }
+static void buffered_image(JSContext *ctx){
+ eval_error(ctx,"P.resource({bufferMesh:1})");
+ eval_error(ctx,"P.resource({fastMesh:1})");
+ eval_error(ctx,"P.resource({indexMeshBands:1})");
+ eval_ok(ctx,"P.resource({maxSegments:1,spare:0,bufferMesh:true,fastMesh:true,indexMeshBands:true});P.beginMeshFrame(2178,1024,8000000,8)");
+ ksn_proc_gouraud_patch mesh=triangle(63488);
+ float z[3]={0,1,0};
+ append(ctx,&mesh,z);eval_ok(ctx,"P.commit()");
+ REQUIRE(kobako_proc_backdrop(NULL,0,135,expected)==KSN_OK);
+ ksn_image_port port;kobako_proc_image_port(&port);
+ for(unsigned attempt=0;attempt<3;attempt++){
+  kobako_proc_mesh_bytes memory;
+  kobako_proc_mesh_fail_after(attempt==0?-1:attempt==1?1:0);
+  kobako_proc_prepare_render(4);
+  kobako_proc_mesh_memory(&memory);
+  if(attempt==2)REQUIRE(!memory.staged);
+  else REQUIRE(memory.staged==21*21*2);
+  for(unsigned y=0;y<135;y+=4){
+   const unsigned rows=135-y<4?135-y:4;
+   REQUIRE(port.read_rows(port.ctx,0,0,y,rows,0,240,actual+y*240,240)==KSN_OK);
+  }
+  REQUIRE(!memcmp(actual,expected,sizeof actual));
+  uint16_t span[32];uint8_t alpha[32];
+  REQUIRE(port.read_span(port.ctx,0,0,12,5,32,span,alpha)==KSN_OK);
+  REQUIRE(!memcmp(span,expected+12*240+5,sizeof span));
+  for(unsigned i=0;i<32;i++)REQUIRE(alpha[i]==255);
+  kobako_proc_present_result(attempt==2?KSN_OK:KSN_IO);
+  kobako_proc_mesh_memory(&memory);
+  REQUIRE(!memory.staged&&kobako_proc_pending()==(attempt!=2));
+ }
+ kobako_proc_mesh_fail_after(-1);
+ eval_ok(ctx,"P.beginMeshFrame(2178,1024,8000000,8)");
+ append(ctx,&mesh,z);eval_ok(ctx,"P.commit()");
+ kobako_proc_present_result(KSN_OK); /* Commit before the view binds the image. */
+ kobako_proc_prepare_render(4);
+ kobako_proc_mesh_bytes memory;
+ kobako_proc_mesh_memory(&memory);REQUIRE(memory.staged==21*21*2);
+ REQUIRE(port.read_rows(port.ctx,0,0,10,4,0,240,actual+10*240,240)==KSN_OK);
+ REQUIRE(!memcmp(actual+10*240,expected+10*240,4*240*sizeof(uint16_t)));
+ kobako_proc_present_result(KSN_OK);
+ kobako_proc_prepare_render(4);
+ kobako_proc_mesh_memory(&memory);REQUIRE(!memory.staged);
+ kobako_proc_reset();
+ puts("MESH_BUFFERED_IMAGE_PASS bounded raster rows span repair fallback release");
+}
 static void direct(void){
  uint8_t storage[1024];ksn_mesh_snapshot s={.packets={storage,sizeof storage,0,0},.work_limit=8000000,.enabled=true};
  ksn_proc_gouraud_patch red=triangle(63488),blue=triangle(31);
@@ -33,6 +78,17 @@ static void direct(void){
  memset(actual,0,sizeof actual);memset(expected,0,sizeof expected);
  REQUIRE(ksn_mesh_render(&s,actual,0,135,one,1));REQUIRE(ksn_mesh_render(&s,expected,0,135,eight,8));
  REQUIRE(!memcmp(actual,expected,sizeof actual)&&actual[12*240+12]==31&&actual[12*240+25]==63488);
+ memset(expected,0,sizeof expected);
+ REQUIRE(ksn_mesh_render_opaque_fast(&s,expected,0,135,eight,8));
+ REQUIRE(!memcmp(actual,expected,sizeof actual));
+ ksn_mesh_band_index *index=malloc(ksn_mesh_band_index_bytes());
+ REQUIRE(index&&ksn_mesh_band_index_build(index,&s));
+ memset(actual,0,sizeof actual);
+ for(unsigned y=0;y<135;y+=8)
+  REQUIRE(ksn_mesh_band_index_render(index,actual+y*240,y,y+8<=135?8:135-y,eight));
+ REQUIRE(!memcmp(actual,expected,sizeof actual));
+ REQUIRE(!ksn_mesh_band_index_render(index,actual,7,2,eight));
+ free(index);
  ksn_mesh_snapshot too_small={.packets={storage,1,0,0},.work_limit=8000000,.enabled=true};
  REQUIRE(!ksn_mesh_append(&too_small,&red,a,1)&&!too_small.packets.size);
  too_small.packets.capacity=sizeof storage;too_small.work_limit=0;REQUIRE(!ksn_mesh_append(&too_small,&red,a,1));
@@ -45,6 +101,24 @@ static void direct(void){
  s.packets.size=0;s.packets.packets=0;s.work=0;
  REQUIRE(ksn_mesh_append(&s,&blue,a,2)&&ksn_mesh_append(&s,&red,a,1));
  memset(actual,0,sizeof actual);REQUIRE(ksn_mesh_render(&s,actual,0,135,one,1)&&actual[12*240+12]==31);
+ /* Off-screen vertices, a nearly horizontal edge and a shared diagonal
+  * exercise row clipping with both constant and interpolated RGB565. */
+ red.vertices[0]=(ksn_proc_gouraud_vertex){-8,10.25f,-1,63488,63488};
+ red.vertices[1]=(ksn_proc_gouraud_vertex){230.25f,11.75f,-1,63488,63488};
+ red.vertices[2]=(ksn_proc_gouraud_vertex){243.75f,134.5f,-1,63488,63488};
+ blue.vertices[0]=red.vertices[0];
+ blue.vertices[1]=red.vertices[2];
+ blue.vertices[2]=(ksn_proc_gouraud_vertex){-4,134.75f,-1,31,31};
+ s.packets.size=0;s.packets.packets=0;s.work=0;
+ REQUIRE(ksn_mesh_append(&s,&red,a,1)&&ksn_mesh_append(&s,&blue,a,2));
+ memset(expected,0,sizeof expected);memset(actual,0,sizeof actual);
+ REQUIRE(ksn_mesh_render_opaque_fast(&s,expected,0,135,eight,8));
+ index=malloc(ksn_mesh_band_index_bytes());
+ REQUIRE(index&&ksn_mesh_band_index_build(index,&s));
+ for(unsigned y=0;y<135;y+=8)
+  REQUIRE(ksn_mesh_band_index_render(index,actual+y*240,y,y+8<=135?8:135-y,eight));
+ REQUIRE(!memcmp(actual,expected,sizeof actual));
+ free(index);
  puts("MESH_DEPTH_RENDER_PASS crossing row1_row8 finite holes immutable_append");
 }
 static size_t sided_actor(JSContext *ctx,const char *name){
@@ -107,6 +181,7 @@ int main(void){
  direct();JSRuntime *rt=JS_NewRuntime();REQUIRE(rt);JSContext *ctx=JS_NewContext(rt);REQUIRE(ctx);
  JSValue g=JS_GetGlobalObject(ctx),p=JS_NewObject(ctx);REQUIRE(kobako_shiki_api_install(ctx,p)==ESP_OK);
  REQUIRE(JS_SetPropertyStr(ctx,g,"K",p)>=0);JS_FreeValue(ctx,g);eval_ok(ctx,"globalThis.P=K.shiki;globalThis.kobako={kasane:K}");
+ buffered_image(ctx);
  ksn_proc_gouraud_patch red=triangle(63488),blue=triangle(31);float z[3]={0,0,0};
  /* Reciprocal multiplication and per-weight division differ at an authored
   * material boundary even with one face and uniform depth. Compare actual C

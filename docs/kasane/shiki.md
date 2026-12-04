@@ -63,6 +63,9 @@
 | `draw(handle, ...inputs)` または `draw(handle, [inputs])` | 0〜8 個の有限な数（足りない分は 0） | `BUSY`: beginFrame required、`CLOSED`、`INVALID_ARGUMENT`: non-finite input／typed point run failed、`LIMIT_EXCEEDED`: frame drawing limit |
 | `commit()` | | `BUSY`: resource(surface ID) required（面 1 で `resource` 前） |
 | `resource({maxSegments, spare}?)`／`createSurface({maxSegments, spare}?)` | `maxSegments` 1〜1,024、`spare` 0〜1,024（省略で `maxSegments` と同じ。面のバッファは `maxSegments + spare` 線分を 1 回だけ確保し、表示中のフレームと組み立て中のフレームがそこに収まる。`docs/vm/qjs-observe.md` §25） | `LIMIT_EXCEEDED`: two surfaces maximum。収まらないフレームは `draw` が `LIMIT_EXCEEDED`（frame drawing limit (… exceed maxSegments + spare)） |
+| `resource({bufferMesh:true})` | 面0の新規メッシュ画像をLCD転送前に描画する。画像外接矩形のRGB565バッファは1回の提示中だけ保持する。既定値は `false`。 | 一時領域が取れない場合は帯ごとの描画を使う。 |
+| `resource({fastMesh:true})` | 面0で各頂点の2色が等しいメッシュを高速化する。輪郭付近は高精度の共有辺判定を使用し、深度は倍精度の平面から評価する。色は単精度で補間し、広い三角形では走査範囲を絞る。同色の面では、補間結果が同じRGB565画素を直接塗る。既定値は `false`。 | 細い三角形や2色のマスクを持つ面は通常のメッシュ描画を使う。 |
+| `resource({indexMeshBands:false})` | 一時索引の自動使用を無効にする。通常は `bufferMesh` と `fastMesh` が有効で、深度ワーク領域が8行かつ提出済み頂点・三角形が容量内なら、先行描画中だけ8行単位の索引を使う。 | 容量外のメッシュや索引のメモリ不足では、索引を使わずに先行描画する。 |
 
 `kobako.derby.ser()` は JS を通らずに `kobako_proc_draw_numbers()`（`draw` の後半）を呼ぶ。`kobako.shapes` は組み立て中のフレームへ直接書く（`kobako_proc_native_line()` など）。
 
