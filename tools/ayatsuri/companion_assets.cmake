@@ -1,8 +1,10 @@
 # Pet Companion models live in cardputer-development-archive. Keep the
 # revision and individual file digests together when updating the pack.
 set(COMPANION_MODEL_REVISION "4050a631d30fa030731a854fa9a6ecff7d799eff")
-set(COMPANION_ASSET_DIR "${CMAKE_BINARY_DIR}/companion-models-${COMPANION_MODEL_REVISION}"
-    CACHE PATH "Directory containing the pinned Pet Companion models")
+set(COMPANION_ASSET_DIR "" CACHE PATH "Use a specific directory for the pinned Pet Companion models")
+if(NOT COMPANION_ASSET_DIR)
+    set(COMPANION_ASSET_DIR "${CMAKE_BINARY_DIR}/companion-models-${COMPANION_MODEL_REVISION}")
+endif()
 option(COMPANION_ASSET_FETCH "Fetch missing Pet Companion assets from the model repository" ON)
 
 function(companion_assets result)
