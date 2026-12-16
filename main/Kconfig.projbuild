@@ -1,5 +1,13 @@
 menu "Kobako VM (diagnostics)"
 
+    config KOBAKO_USB_JS_TRIAL
+        bool "Enable temporary USB JavaScript runs (physical opt-in)"
+        default n
+        help
+            Private development builds only. The physical Ctrl+G key on
+            idle HOME opens a 90 second USB-only trial window. Sources go
+            to volatile memory, not the Playground or a saved work slot.
+
     config KOBAKO_VM_SELFTEST
         bool "Enable USB L lifecycle self-test"
         default n

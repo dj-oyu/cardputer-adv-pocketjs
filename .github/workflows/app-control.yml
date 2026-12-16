@@ -28,6 +28,7 @@ jobs:
         run: |
           python tools/test_usb_console.py
           python tools/test_session_dispatch.py
+          python tools/test_usb_js_trial.py
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: dj-oyu/esp-device-broker-mcp
@@ -71,3 +72,10 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh"
           idf.py -B build_control -D SDKCONFIG="$PWD/build_control/sdkconfig" -D PROJECT_VER="${SOURCE_HEAD:0:12}" build
+      - name: Opt-in USB JavaScript trial firmware link
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          printf '%s\n' 'CONFIG_KOBAKO_USB_JS_TRIAL=y' > build_control/sdkconfig.trial.defaults
+          idf.py -B build_usb_trial -D SDKCONFIG="$PWD/build_usb_trial/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;$PWD/build_control/sdkconfig.trial.defaults" -D PROJECT_VER="${SOURCE_HEAD:0:12}" build
+          grep -qx 'CONFIG_KOBAKO_USB_JS_TRIAL=y' build_usb_trial/sdkconfig

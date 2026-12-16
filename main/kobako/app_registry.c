@@ -224,6 +224,11 @@ static const app_manifest_t MANIFESTS[] = {
      .runtime=APP_RUNTIME_KOBAKO, .api=API_0_2,
      .required=CAPS_OVERLAY, .optional=CAPS_NONE, .works=APP_WORKS_NONE},
 
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+    {.id="local.usbtrial", .title="USB TRIAL", .entry="src:trial",
+     .runtime=APP_RUNTIME_KOBAKO, .api=API_0_2,
+     .required=CAPS_KASANE, .optional=CAPS_NONE, .works=APP_WORKS_NONE},
+#endif
     // A work started by kobako.workspace.run(). Its own identity, so its
     // storage is its own and the Playground's is out of reach.
     {.id=APP_ID_WORK, .title="WORK", .entry="src:work",
