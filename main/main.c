@@ -66,6 +66,9 @@
 #include "scene_mem.h"
 #include "vmprobe.h"
 #include "sdkconfig.h"
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+#include "usb_js_trial.h"
+#endif
 #include "driver/usb_serial_jtag.h"
 #include "usb_console.h"
 #include "freertos/FreeRTOS.h"
@@ -426,6 +429,21 @@ static bool usb_stroke(char c, keystroke_t *k) {
     return true;
 }
 
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+static atomic_bool trial_physical_key;
+static atomic_uint trial_pending;
+static uint8_t trial_message[TRIAL_HEADER+TRIAL_CHUNK];
+static usb_js_trial_t trial;
+static bool trial_armed;
+
+// Single producer: input task. Single consumer: UI task. Host waits for ACK.
+void usb_js_trial_enqueue(const uint8_t *body,size_t len) {
+    if(len>sizeof(trial_message)||atomic_load(&trial_pending))return;
+    memcpy(trial_message,body,len);
+    atomic_store(&trial_pending,(unsigned)len);
+}
+#endif
+
 static void input_task(void *arg) {
     (void)arg;
     unsigned polls=0;
@@ -439,6 +457,13 @@ static void input_task(void *arg) {
         const int64_t poll_t0=esp_timer_get_time();
 #endif
         bool have=keymap_poll(&k);
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+        // Only a real keyboard event (before USB translation) can grant this.
+        if(have && !atomic_load(&text_screen) && k.len==1 && k.text[0]==0x07) {
+            atomic_store(&trial_physical_key,true);
+            have=false;
+        }
+#endif
         motion_poll();
 #ifdef CONFIG_KOBAKO_FRAME_BREAKDOWN
         frame_bd_input((uint32_t)(esp_timer_get_time()-poll_t0));
@@ -527,7 +552,12 @@ static unsigned    home_phase;
 // The home screen predates this table and keeps its own shapes, so it is
 // adapted rather than changed.
 static bool home_dirty(void) { return true; }   // the background animates
-static void home_draw(void)  { shell_draw(home_error,home_phase++); }
+static void home_draw(void) {
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+    if (trial_armed && !home_error) { shell_draw("USB JS TRIAL READY",home_phase++); return; }
+#endif
+    shell_draw(home_error,home_phase++);
+}
 
 static void enter(screen_id_t next);
 static void begin_run(const char *app_id, const char *prelude, size_t prelude_len,
@@ -769,6 +799,9 @@ static const native_app_t native_apps[]={
     NATIVE_APP("local.tutorial","TUTORIAL (dynamic source unsupported)",NULL,NULL,0),
     NATIVE_APP("local.deskclock","DESK CLOCK (overlay unsupported)",NULL,NULL,0),
     NATIVE_APP("local.work","WORK (dynamic source unsupported)",NULL,NULL,0),
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+    NATIVE_APP("local.usbtrial","USB TRIAL (app-control unsupported)",NULL,NULL,0),
+#endif
     NATIVE_APP("local.vmprobe","VM PROBE (typed workloads unsupported)",NULL,NULL,0),
 };
 static unsigned native_catalog_count(void) { return sizeof(native_apps)/sizeof(native_apps[0]); }
@@ -1168,7 +1201,11 @@ static void tick_run(bool have, const keystroke_t *stroke) {
     // Not a work launched by workspace.run(): every work shares APP_ID_WORK, so a
     // kept one could not be told from the next.
     if(leave && owner==SCREEN_HOME && app_can_suspend() &&
-       strcmp(app_registry_current()->id,APP_ID_WORK)) {
+       strcmp(app_registry_current()->id,APP_ID_WORK)
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+       && strcmp(app_registry_current()->id,"local.usbtrial")
+#endif
+       ) {
         esp_err_t suspended=app_suspend();
         if(suspended==ESP_OK)suspend_run();
         else end_run(suspended);
@@ -1356,6 +1393,49 @@ static void native_fingerprint(uint8_t hash[32],char version[48]) {
     memcpy(version,description->version,n);version[n]=0;
 }
 
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+static void trial_pump(void) {
+    uint64_t now=(uint64_t)esp_timer_get_time()/1000;
+    bool ours=running && !strcmp(app_registry_current()->id,"local.usbtrial");
+    bool permitted=screen==SCREEN_HOME && !home_modal() &&
+                  !overlay_running() && !overlay_starting() &&
+                  !app_dormant_id()[0] && (!running || ours);
+    bool arm=atomic_exchange(&trial_physical_key,false);
+    if(!permitted || atomic_load(&stop)) usb_js_trial_close(&trial);
+    else if(arm) {
+        usb_js_trial_arm(&trial,now);
+        home_error=NULL;
+        ESP_LOGI("usbtrial","USB JS ready for 90 seconds");
+    }
+    trial_armed=usb_js_trial_active(&trial,now);
+
+    unsigned len=atomic_load(&trial_pending);
+    if(!len)return;
+    uint8_t ack[TRIAL_HEADER+2];
+    memcpy(ack,trial_message,TRIAL_HEADER);
+    ack[TRIAL_HEADER+1]=ack[1];
+    ack[1]=TRIAL_ACK; ack[2]=2; ack[3]=0;
+    char *source; size_t size;
+    ack[TRIAL_HEADER]=usb_js_trial_handle(&trial,now,trial_message,len,&source,&size);
+    atomic_store(&trial_pending,0);
+    if(source) {
+        if(ours) { app_request_stop(); end_run(ESP_OK); }
+        if(transition_pending() || running) ack[TRIAL_HEADER]=TRIAL_BUSY;
+        else {
+            home_error=NULL;
+            begin_run("local.usbtrial",NULL,0,source,size);
+            if(transition_pending()) { cancel_deferred_start(); ack[TRIAL_HEADER]=TRIAL_BUSY; }
+            else if(!running && run_started!=ESP_ERR_NOT_FOUND) {
+                ESP_LOGW("usbtrial","%s",app_error());
+                ack[TRIAL_HEADER]=TRIAL_EVAL_ERROR;
+            }
+        }
+        free(source);
+    }
+    (void)kobako_bridge_emit_namespace('P',ack,sizeof(ack));
+}
+#endif
+
 static void ui_task(void *arg) {
     (void)arg;
     // Before anything can post: every producer of a completion runs on a task
@@ -1464,6 +1544,12 @@ static void ui_task(void *arg) {
         // For net_autosync_poll(): the home screen is idle only while nobody is
         // typing at it, and `have` is consumed by the handlers below.
         const bool key_seen=have;
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+        if(have && (stroke.nav==KEY_BACK || !running) && trial_armed)
+            usb_js_trial_close(&trial);
+        trial_pump();
+        if(transition_pending()) { vTaskDelay(1);continue; }
+#endif
 #ifdef CONFIG_KSN_DEVICE_PROBE
         /* Replay the visual diagnostic from the physical keyboard as well. */
         if(have&&!running&&screen==SCREEN_HOME&&stroke.len==1&&stroke.text[0]=='~'){

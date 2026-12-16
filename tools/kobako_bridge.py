@@ -47,13 +47,13 @@ KIND_NAME = {HELLO: 'HELLO', WELCOME: 'WELCOME', REQUEST: 'REQUEST',
              RESPONSE: 'RESPONSE', ERROR: 'ERROR', EVENT: 'EVENT', BYE: 'BYE'}
 
 
-def encode(kind, session, request, payload=b''):
+def encode(kind, session, request, payload=b'', *, namespace=TYPE):
     """One wire frame. `payload` is already the bytes the kind defines."""
     if len(payload) > MAX_PAYLOAD:
         raise ValueError(f'payload {len(payload)} over maxPayloadBytes {MAX_PAYLOAD}')
     body = struct.pack('<BBHII', VERSION, kind, len(payload), session, request) + payload
     body += struct.pack('<I', zlib.crc32(body))
-    return bytes([START, TYPE]) + binascii.hexlify(body) + b'\n'
+    return bytes([START, namespace]) + binascii.hexlify(body) + b'\n'
 
 
 class Reader:
@@ -66,7 +66,8 @@ class Reader:
     the same thing.
     """
 
-    def __init__(self):
+    def __init__(self, namespace=TYPE):
+        self.namespace = namespace
         self.state = 'text'
         self.hex = bytearray()
         self.text = bytearray()
@@ -108,12 +109,14 @@ class Reader:
                     self._flush_text(out)
                     self.state = 'type'
                 else:
+                    if len(self.text) >= 4096:
+                        self.text.clear()
                     self.text.append(c)
                 continue
             if self.state == 'type':
                 if c == START:
                     continue
-                self.state = 'hex' if c == TYPE else 'skip'
+                self.state = 'hex' if c == self.namespace else 'skip'
                 self.hex = bytearray()
                 continue
             if self.state == 'hex':
@@ -123,7 +126,11 @@ class Reader:
                     out.append(('bad', 'restarted mid-frame'))
                     self.state = 'type'
                 elif chr(c) in '0123456789abcdef':
-                    self.hex.append(c)
+                    if len(self.hex) >= MAX_FRAME * 2:
+                        self.state = 'skip'
+                        out.append(('bad', 'oversized frame'))
+                    else:
+                        self.hex.append(c)
                 else:
                     out.append(('bad', 'non-hex byte in a frame'))
                     self.state = 'skip'

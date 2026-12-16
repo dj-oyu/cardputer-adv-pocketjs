@@ -4,6 +4,7 @@
 #include "kobako_api.h"
 #include "driver/usb_serial_jtag.h"
 #include "usb_console.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -74,6 +75,9 @@ static bridge_slot_t *rx_slot;
 /* C has independent assembly and owner inbox, surviving guest teardown. */
 static bridge_slot_t control_slot;
 static uint8_t rx_namespace;
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+void usb_js_trial_enqueue(const uint8_t *body,size_t len);
+#endif
 
 static int hex_digit(uint8_t c) {
     if(c>='0'&&c<='9') return c-'0';
@@ -99,6 +103,9 @@ static void rx_finish(void) {
         return;
     }
     if(rx_namespace=='C') { app_control_receive(d,rx_length-4u);return; }
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+    if(rx_namespace=='P') { usb_js_trial_enqueue(d,rx_length-4u);return; }
+#endif
     rx_slot->length=rx_length;
     // Published last: the consumer reads the slot only after this store.
     atomic_store(&inbox_head,atomic_load(&inbox_head)+1);
@@ -111,7 +118,11 @@ static void rx_feed(uint8_t c) {
         return;
     case RX_TYPE:
         if(c==0x1d) return;                   // a restart inside a restart
-        if(c!='B' && c!='C') { rx_state=RX_SKIP; return; }
+        if(c!='B' && c!='C'
+#ifdef CONFIG_KOBAKO_USB_JS_TRIAL
+           && c!='P'
+#endif
+          ) { rx_state=RX_SKIP; return; }
         rx_namespace=c;
         if(c=='B' && atomic_load(&inbox_head)-atomic_load(&inbox_tail)>=2) {
             // The JS task has not drained. Refusing the frame here rather than
@@ -120,7 +131,7 @@ static void rx_feed(uint8_t c) {
             rx_state=RX_SKIP;
             return;
         }
-        rx_slot=c=='C'?&control_slot:&inbox[atomic_load(&inbox_head)&1u];
+        rx_slot=c!='B'?&control_slot:&inbox[atomic_load(&inbox_head)&1u];
         rx_length=0;
         rx_state=RX_HIGH;
         return;
